@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Order, Payment, Product, ProductReturn, UserProfile, ProfileUpdateRequest } from '../types';
 import { Language, getTranslation } from '../translations';
-import { ShoppingBag, FileText, Heart, Clock, AlertTriangle, RefreshCw, Eye, CheckCircle, HelpCircle, LayoutGrid, Activity, Syringe, Scissors, Smile, ShieldCheck, Layers, MessageSquare, Send, X, Trash2, User, MapPin, Building, Phone, ChevronDown, Truck, BarChart3, Lock, Printer, Key, Edit3 } from 'lucide-react';
+import { ShoppingBag, FileText, Heart, Clock, AlertTriangle, RefreshCw, Eye, CheckCircle, HelpCircle, LayoutGrid, Activity, Syringe, Scissors, Smile, ShieldCheck, Layers, MessageSquare, Send, X, Trash2, User, Mail, MapPin, Building, Phone, ChevronDown, Truck, BarChart3, Lock, Printer, Key, Edit3 } from 'lucide-react';
 import { collection, addDoc, serverTimestamp, updateDoc, doc, query, where, onSnapshot, deleteDoc } from 'firebase/firestore';
 import { updatePassword } from 'firebase/auth';
 import { db, auth } from '../firebase';
@@ -80,6 +80,7 @@ export default function DoctorDashboard({
   const [pendingProfileRequest, setPendingProfileRequest] = useState<ProfileUpdateRequest | null>(null);
 
   const [profileName, setProfileName] = useState(user.name);
+  const [profileEmail, setProfileEmail] = useState(user.email || '');
   const [profilePhone, setProfilePhone] = useState(user.phone);
   const [profileClinic, setProfileClinic] = useState(user.clinicName);
   const [newPassword, setNewPassword] = useState('');
@@ -114,6 +115,7 @@ export default function DoctorDashboard({
   // Update edit form values when user prop changes (e.g. after database load/update)
   useEffect(() => {
     setProfileName(user.name || '');
+    setProfileEmail(user.email || '');
     setProfilePhone(user.phone || '');
     setProfileClinic(user.clinicName || '');
   }, [user]);
@@ -236,6 +238,7 @@ export default function DoctorDashboard({
         doctorPhone: user.phone || '',
         currentData: {
           name: user.name || '',
+          email: user.email || '',
           phone: user.phone || '',
           clinicName: user.clinicName || '',
           location: user.location || '',
@@ -246,6 +249,7 @@ export default function DoctorDashboard({
         },
         requestedChanges: {
           name: profileName.trim(),
+          email: profileEmail.trim() || user.email || '',
           phone: profilePhone.trim(),
           clinicName: profileClinic.trim(),
           location: locationStr,
@@ -965,8 +969,8 @@ export default function DoctorDashboard({
               {/* Notice Box */}
               <div className="bg-blue-50 border border-blue-200 text-blue-800 p-3.5 rounded-2xl text-xs font-semibold leading-relaxed">
                 {lang === 'fr'
-                  ? 'ℹ️ Note : Les modifications apportées à vos coordonnées (nom, téléphone, clinique, wilaya) seront soumises à l\'administration pour révision et validation avant d\'être appliquées.'
-                  : 'ℹ️ تنبيه: تعديلات بيانات الحساب (الاسم، الهاتف، العيادة، العنوان) تُرسل كطلب رسمي للإدارة لمراجعتها والموافقة عليها قبل اعتمادها في حسابك.'}
+                  ? 'ℹ️ Note : Les modifications apportées à vos coordonnées (nom, email, téléphone, clinique, wilaya) seront soumises à l\'administration pour révision et validation avant d\'être appliquées.'
+                  : 'ℹ️ تنبيه: تعديلات بيانات الحساب (الاسم، البريد الإلكتروني، الهاتف، العيادة، العنوان) تُرسل كطلب رسمي للإدارة لمراجعتها والموافقة عليها قبل اعتمادها وتحديثها في كل الصفحات.'}
               </div>
 
               {/* Doctor Name */}
@@ -985,6 +989,27 @@ export default function DoctorDashboard({
                     value={profileName}
                     onChange={(e) => setProfileName(e.target.value)}
                     placeholder={lang === 'fr' ? 'Dr. Ahmed Benali' : 'د. أحمد بن علي'}
+                    className={`w-full bg-slate-50 border border-slate-200 rounded-xl py-3 px-10 text-sm focus:outline-hidden focus:border-brand-cyan ${isRtl ? 'pr-10 pl-4' : 'pl-10 pr-4'}`}
+                  />
+                </div>
+              </div>
+
+              {/* Doctor Email */}
+              <div className="space-y-1">
+                <label htmlFor="doctor-profile-email" className="text-xs font-bold text-slate-500 uppercase tracking-wider">
+                  {lang === 'fr' ? 'Email' : 'البريد الإلكتروني'}
+                </label>
+                <div className="relative">
+                  <Mail size={16} className="absolute top-1/2 -translate-y-1/2 text-slate-400 left-3 rtl:right-3 rtl:left-auto" />
+                  <input
+                    id="doctor-profile-email"
+                    name="doctorEmail"
+                    type="email"
+                    autoComplete="email"
+                    value={profileEmail}
+                    onChange={(e) => setProfileEmail(e.target.value)}
+                    placeholder="doctor@example.com"
+                    dir="ltr"
                     className={`w-full bg-slate-50 border border-slate-200 rounded-xl py-3 px-10 text-sm focus:outline-hidden focus:border-brand-cyan ${isRtl ? 'pr-10 pl-4' : 'pl-10 pr-4'}`}
                   />
                 </div>

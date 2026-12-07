@@ -40,7 +40,14 @@ export default function ClientSituationView({
   const { alert } = useAppDialog();
   const isRtl = lang === 'ar';
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedClient, setSelectedClient] = useState<UserProfile | null>(null);
+  const [selectedClientId, setSelectedClientId] = useState<string | null>(null);
+  const selectedClient = useMemo<UserProfile | null>(
+    () => (selectedClientId ? usersList.find((u) => u.uid === selectedClientId) || null : null),
+    [usersList, selectedClientId]
+  );
+  const setSelectedClient = (client: UserProfile | null) => {
+    setSelectedClientId(client ? client.uid : null);
+  };
   const [clientFilterTab, setClientFilterTab] = useState<'all' | 'debtors' | 'settled'>('all');
   const [showReturnForm, setShowReturnForm] = useState(false);
   const [returnOrderId, setReturnOrderId] = useState('');
@@ -1195,7 +1202,20 @@ export default function ClientSituationView({
                                 {onPrintInvoice && (
                                   <button
                                     type="button"
-                                    onClick={() => onPrintInvoice(order)}
+                                    onClick={() =>
+                                      onPrintInvoice(
+                                        selectedClient
+                                          ? {
+                                              ...order,
+                                              doctorName: selectedClient.name || order.doctorName,
+                                              doctorClinic: selectedClient.clinicName || order.doctorClinic,
+                                              doctorPhone: selectedClient.phone || order.doctorPhone,
+                                              doctorWilayaName: selectedClient.wilayaName || order.doctorWilayaName,
+                                              doctorCommuneName: selectedClient.communeName || order.doctorCommuneName
+                                            }
+                                          : order
+                                      )
+                                    }
                                     className="p-1.5 text-slate-400 hover:text-purple-600 hover:bg-purple-50 rounded-lg transition-colors inline-flex items-center gap-1 text-xs font-bold cursor-pointer"
                                     title={lang === 'fr' ? 'Imprimer Facture' : 'طباعة الفاتورة'}
                                   >

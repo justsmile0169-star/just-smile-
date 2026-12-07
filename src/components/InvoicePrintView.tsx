@@ -392,10 +392,10 @@ export default function InvoicePrintView({ order, doctor, lang, shopInfo, onClos
                 background: C.grayLight,
               }}>
                 {[
-                  { label: 'Nom du client', value: order.doctorName, bold: true },
+                  { label: 'Nom du client', value: doctor?.name || order.doctorName, bold: true },
                   { label: 'Date', value: invoiceDate },
                   { label: 'Mode de paiement', value: isCash ? 'Comptant / Livraison' : 'Crédit 15 jours', accent: true },
-                  { label: 'Commercial', value: order.commercialName || 'Directe' },
+                  { label: 'Commercial', value: order.commercialName || doctor?.commercialName || 'Directe' },
                 ].map((field, i) => (
                   <div key={i} style={{
                     padding: '5px 10px',
@@ -430,14 +430,24 @@ export default function InvoicePrintView({ order, doctor, lang, shopInfo, onClos
                   lineHeight: 1.7,
                 }}>
                   <span style={{ fontWeight: 700, color: '#94A3B8', fontSize: '6.5pt', textTransform: 'uppercase', letterSpacing: '0.5px' }}>Cabinet — </span>
-                  <span style={{ fontWeight: 600, color: C.text }}>{order.doctorClinic}</span>
+                  <span style={{ fontWeight: 600, color: C.text }}>{doctor?.clinicName || order.doctorClinic}</span>
                   <span style={{ margin: '0 8px', color: C.border }}>|</span>
-                  <span style={{ fontWeight: 700, color: '#94A3B8' }}>Tél. </span>{order.doctorPhone}
-                  {(order.doctorWilayaName || doctor?.location) && (
+                  <span style={{ fontWeight: 700, color: '#94A3B8' }}>Tél. </span>{doctor?.phone || order.doctorPhone}
+                  {doctor?.email && (
+                    <>
+                      <span style={{ margin: '0 8px', color: C.border }}>|</span>
+                      <span style={{ fontWeight: 700, color: '#94A3B8' }}>Email </span>{doctor.email}
+                    </>
+                  )}
+                  {(doctor?.wilayaName || order.doctorWilayaName || doctor?.location) && (
                     <>
                       <span style={{ margin: '0 8px', color: C.border }}>|</span>
                       <span style={{ fontWeight: 700, color: '#94A3B8' }}>Adr. </span>
-                      {order.doctorWilayaName ? `${order.doctorWilayaName}${order.doctorCommuneName ? ` (${order.doctorCommuneName})` : ''}` : doctor?.location}
+                      {doctor?.wilayaName
+                        ? `${doctor.wilayaName}${doctor.communeName ? ` (${doctor.communeName})` : ''}`
+                        : order.doctorWilayaName
+                        ? `${order.doctorWilayaName}${order.doctorCommuneName ? ` (${order.doctorCommuneName})` : ''}`
+                        : doctor?.location}
                     </>
                   )}
                 </div>
@@ -688,9 +698,10 @@ export default function InvoicePrintView({ order, doctor, lang, shopInfo, onClos
             {/* Receipt Metadata */}
             <div style={{ fontSize: '7.5pt', lineHeight: 1.45, marginBottom: '8px' }}>
               <div><b>Date:</b> {invoiceDate}</div>
-              <div><b>Client:</b> {order.doctorName}</div>
-              <div><b>Cabinet:</b> {order.doctorClinic}</div>
-              <div><b>Tél Client:</b> {order.doctorPhone}</div>
+              <div><b>Client:</b> {doctor?.name || order.doctorName}</div>
+              <div><b>Cabinet:</b> {doctor?.clinicName || order.doctorClinic}</div>
+              <div><b>Tél Client:</b> {doctor?.phone || order.doctorPhone}</div>
+              {doctor?.email && <div><b>Email:</b> {doctor.email}</div>}
               <div><b>Mode de Paiement:</b> {isCash ? 'Comptant (COD)' : 'Crédit (15j)'}</div>
             </div>
 

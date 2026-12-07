@@ -335,6 +335,7 @@ export interface ProfileUpdateRequest {
   doctorPhone: string;
   currentData: {
     name: string;
+    email?: string;
     phone: string;
     clinicName: string;
     location: string;
@@ -345,6 +346,7 @@ export interface ProfileUpdateRequest {
   };
   requestedChanges: {
     name: string;
+    email?: string;
     phone: string;
     clinicName: string;
     location: string;

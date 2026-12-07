@@ -10,6 +10,7 @@ import { hasPermission } from '../utils/permissions';
 import { ensureStaffFirebaseAuth, syncStaffDirectory } from '../utils/staffAuth';
 import { logActivity } from '../utils/activityLogger';
 import { deleteProductFully, findProductByCode } from '../utils/productFirestore';
+import { syncDoctorProfileEverywhere } from '../utils/syncDoctorProfileAcrossApp';
 import { playScanBeep } from '../utils/barcodeGenerator';
 import { LinearBarcodeSvg } from './BarcodePrintView';
 import BarcodeScanner from './BarcodeScanner';
@@ -222,6 +223,14 @@ export default function AdminDashboard({
   const [rejectingRequest, setRejectingRequest] = useState<ProfileUpdateRequest | null>(null);
   const [rejectionReasonText, setRejectionReasonText] = useState('');
 
+  const doctorsByIdMap = useMemo(() => {
+    const map = new Map<string, UserProfile>();
+    (usersList || []).forEach((u) => {
+      if (u.uid) map.set(u.uid, u);
+    });
+    return map;
+  }, [usersList]);
+
   const pendingProfileRequestsCount = useMemo(() => {
     return (profileUpdateRequestsList || []).filter((r) => r.status === 'pending').length;
   }, [profileUpdateRequestsList]);
@@ -229,101 +238,52 @@ export default function AdminDashboard({
   const handleApproveProfileRequest = async (req: ProfileUpdateRequest) => {
     const confirmed = await confirm(
       lang === 'fr'
-        ? `Voulez-vous vraiment approuver les modifications demandées pour le Dr. ${req.doctorName} ?`
-        : `هل أنت متأكد من قبول التعديلات وتحديث بيانات الحساب للطبيب ${req.doctorName}؟`
+        ? `Voulez-vous vraiment approuver les modifications demandées pour le Dr. ${req.doctorName} et les synchroniser sur toutes les pages (commandes, situation client, factures, messages) ?`
+        : `هل أنت متأكد من قبول التعديلات وتحديث بيانات الطبيب ${req.doctorName} ومزامنتها تلقائياً في كل الصفحات (وضعية الزبون، الطلبيات، الفواتير، الرسائل)؟`
     );
     if (!confirmed) return;
 
     setProcessingProfileRequestId(req.id);
     try {
-      const profileUpdates = cleanFirestoreData({
-        name: req.requestedChanges.name,
-        phone: req.requestedChanges.phone,
-        clinicName: req.requestedChanges.clinicName,
-        location: req.requestedChanges.location,
-        wilayaCode: req.requestedChanges.wilayaCode,
-        wilayaName: req.requestedChanges.wilayaName,
-        communeName: req.requestedChanges.communeName,
-        communeNameAscii: req.requestedChanges.communeNameAscii
+      const resolvedEmail = (req.requestedChanges.email || req.currentData?.email || req.doctorEmail || '').trim();
+
+      // 1. Update doctor profile in `users` AND cascade across `orders`, `returns`, `admin_messages`, `profile_update_requests`
+      const syncResult = await syncDoctorProfileEverywhere({
+        primaryDoctorId: req.doctorId,
+        oldEmail: req.currentData?.email || req.doctorEmail,
+        oldPhone: req.currentData?.phone || req.doctorPhone,
+        fallbackCreatedAt: req.createdAt,
+        updates: {
+          name: req.requestedChanges.name,
+          email: resolvedEmail || undefined,
+          phone: req.requestedChanges.phone,
+          clinicName: req.requestedChanges.clinicName,
+          location: req.requestedChanges.location,
+          wilayaCode: req.requestedChanges.wilayaCode,
+          wilayaName: req.requestedChanges.wilayaName,
+          communeName: req.requestedChanges.communeName,
+          communeNameAscii: req.requestedChanges.communeNameAscii
+        }
       });
 
-      // 1. Resolve the doctor's actual document in `users` (by doc ID, uid field, email, or phone)
-      let targetUserDocRef = doc(db, 'users', req.doctorId);
-      let targetDocExists = false;
-
-      const directSnap = await getDoc(targetUserDocRef);
-      if (directSnap.exists()) {
-        targetDocExists = true;
-      } else {
-        const usersCol = collection(db, 'users');
-
-        // Fallback 1: query by `uid` field
-        const byUidSnap = await getDocs(query(usersCol, where('uid', '==', req.doctorId)));
-        if (!byUidSnap.empty) {
-          targetUserDocRef = byUidSnap.docs[0].ref;
-          targetDocExists = true;
-        }
-
-        // Fallback 2: query by `email` (exact or lowercase)
-        if (!targetDocExists && req.doctorEmail?.trim()) {
-          const rawEmail = req.doctorEmail.trim();
-          const lowerEmail = rawEmail.toLowerCase();
-          let byEmailSnap = await getDocs(query(usersCol, where('email', '==', rawEmail)));
-          if (byEmailSnap.empty && lowerEmail !== rawEmail) {
-            byEmailSnap = await getDocs(query(usersCol, where('email', '==', lowerEmail)));
-          }
-          if (!byEmailSnap.empty) {
-            targetUserDocRef = byEmailSnap.docs[0].ref;
-            targetDocExists = true;
-          }
-        }
-
-        // Fallback 3: query by `phone`
-        if (!targetDocExists && req.doctorPhone?.trim()) {
-          const byPhoneSnap = await getDocs(query(usersCol, where('phone', '==', req.doctorPhone.trim())));
-          if (!byPhoneSnap.empty) {
-            targetUserDocRef = byPhoneSnap.docs[0].ref;
-            targetDocExists = true;
-          }
-        }
-      }
-
-      if (targetDocExists) {
-        await updateDoc(targetUserDocRef, profileUpdates);
-      } else {
-        // Doctor document is missing from `users`: recreate it cleanly at `users/{doctorId}`
-        await setDoc(
-          doc(db, 'users', req.doctorId),
-          cleanFirestoreData({
-            uid: req.doctorId,
-            email: req.doctorEmail || '',
-            role: 'doctor',
-            status: 'active',
-            isProfileComplete: true,
-            allowCreditPayment: true,
-            createdAt: req.createdAt || new Date().toISOString(),
-            ...profileUpdates
-          }),
-          { merge: true }
-        );
-        targetUserDocRef = doc(db, 'users', req.doctorId);
-      }
-
       // 2. Mark request as approved
-      await updateDoc(doc(db, 'profile_update_requests', req.id), {
+      await updateDoc(doc(db, 'profile_update_requests', req.id), cleanFirestoreData({
         status: 'approved',
+        doctorName: req.requestedChanges.name,
+        doctorPhone: req.requestedChanges.phone,
+        ...(resolvedEmail ? { doctorEmail: resolvedEmail } : {}),
         reviewedAt: new Date().toISOString(),
         reviewedBy: currentUser.uid,
         reviewedByName: currentUser.name
-      });
+      }));
 
       // 3. Send notification to doctor
       await addDoc(collection(db, 'notifications'), {
-        userId: targetUserDocRef.id,
+        userId: syncResult.primaryUserDocId,
         titleFr: 'Demande de modification acceptée !',
         titleAr: 'تمت الموافقة على طلب تعديل الملف الشخصي!',
-        messageFr: 'Votre demande de modification de coordonnées a été validée et votre profil est maintenant mis à jour.',
-        messageAr: 'تمت مراجعة وقبول طلب تعديل بيانات ملفك الشخصي من قبل الإدارة، وتم تحديث بياناتك بنجاح.',
+        messageFr: 'Votre demande de modification de coordonnées a été validée et votre profil est maintenant mis à jour partout.',
+        messageAr: 'تمت مراجعة وقبول طلب تعديل بيانات ملفك الشخصي من قبل الإدارة، وتم تحديث بياناتك في جميع الصفحات بنجاح.',
         type: 'profile_request',
         isRead: false,
         createdAt: new Date().toISOString()
@@ -334,14 +294,14 @@ export default function AdminDashboard({
         currentUser,
         'Approbation modification profil médecin',
         'profile_request',
-        `Approbation des modifications pour le Dr. ${req.doctorName} (UID: ${targetUserDocRef.id})`,
+        `Approbation & synchronisation globale pour le Dr. ${req.requestedChanges.name} (UID: ${syncResult.primaryUserDocId} • ${syncResult.updatedUsersCount} profil(s), ${syncResult.updatedOrdersCount} commande(s), ${syncResult.updatedReturnsCount} retour(s), ${syncResult.updatedMessagesCount} message(s))`,
         req.id
       );
 
       alert(
         lang === 'fr'
-          ? 'Modifications approuvées et profil mis à jour avec succès !'
-          : 'تم قبول التعديلات وتحديث الملف الشخصي للطبيب بنجاح!',
+          ? `Modifications approuvées et synchronisées partout (${syncResult.updatedUsersCount} compte, ${syncResult.updatedOrdersCount} commande(s)) !`
+          : `تمت الموافقة وتحديث بيانات الطبيب في كل الصفحات بنجاح (تمت مزامنة ${syncResult.updatedUsersCount} حساب و ${syncResult.updatedOrdersCount} طلبية)!`,
         'success'
       );
     } catch (err: any) {
@@ -355,6 +315,45 @@ export default function AdminDashboard({
           : (lang === 'fr'
               ? 'Erreur lors de l\'approbation de la demande.'
               : 'حدث خطأ أثناء الموافقة على طلب التعديل.'),
+        'error'
+      );
+    } finally {
+      setProcessingProfileRequestId(null);
+    }
+  };
+
+  const handleResyncApprovedProfileRequest = async (req: ProfileUpdateRequest) => {
+    setProcessingProfileRequestId(req.id);
+    try {
+      const resolvedEmail = (req.requestedChanges.email || req.currentData?.email || req.doctorEmail || '').trim();
+      const syncResult = await syncDoctorProfileEverywhere({
+        primaryDoctorId: req.doctorId,
+        oldEmail: req.currentData?.email || req.doctorEmail,
+        oldPhone: req.currentData?.phone || req.doctorPhone,
+        fallbackCreatedAt: req.createdAt,
+        updates: {
+          name: req.requestedChanges.name,
+          email: resolvedEmail || undefined,
+          phone: req.requestedChanges.phone,
+          clinicName: req.requestedChanges.clinicName,
+          location: req.requestedChanges.location,
+          wilayaCode: req.requestedChanges.wilayaCode,
+          wilayaName: req.requestedChanges.wilayaName,
+          communeName: req.requestedChanges.communeName,
+          communeNameAscii: req.requestedChanges.communeNameAscii
+        }
+      });
+
+      alert(
+        lang === 'fr'
+          ? `Synchronisation terminée : ${syncResult.updatedUsersCount} profil(s), ${syncResult.updatedOrdersCount} commande(s), ${syncResult.updatedReturnsCount} retour(s), ${syncResult.updatedMessagesCount} message(s) mis à jour !`
+          : `تمت إعادة مزامنة بيانات الطبيب في جميع الصفحات بنجاح (${syncResult.updatedUsersCount} حساب، ${syncResult.updatedOrdersCount} طلبية، ${syncResult.updatedReturnsCount} مرتجع، ${syncResult.updatedMessagesCount} رسالة)!`,
+        'success'
+      );
+    } catch (err) {
+      console.error('Resync approved profile request error:', err);
+      alert(
+        lang === 'fr' ? 'Erreur lors de la synchronisation.' : 'حدث خطأ أثناء إعادة مزامنة البيانات.',
         'error'
       );
     } finally {
@@ -415,6 +414,77 @@ export default function AdminDashboard({
       );
     } finally {
       setProcessingProfileRequestId(null);
+    }
+  };
+
+  // --- Direct Doctor Profile Edit (Admin / Manager) with Global Cascade ---
+  const [editingDoctorProfile, setEditingDoctorProfile] = useState<UserProfile | null>(null);
+  const [editDocName, setEditDocName] = useState('');
+  const [editDocEmail, setEditDocEmail] = useState('');
+  const [editDocPhone, setEditDocPhone] = useState('');
+  const [editDocClinic, setEditDocClinic] = useState('');
+  const [editDocLocation, setEditDocLocation] = useState('');
+  const [savingDoctorEdit, setSavingDoctorEdit] = useState(false);
+
+  const handleOpenEditDoctorModal = (docProfile: UserProfile) => {
+    setEditingDoctorProfile(docProfile);
+    setEditDocName(docProfile.name || '');
+    setEditDocEmail(docProfile.email || '');
+    setEditDocPhone(docProfile.phone || '');
+    setEditDocClinic(docProfile.clinicName || '');
+    setEditDocLocation(docProfile.location || '');
+  };
+
+  const handleSaveDirectDoctorEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingDoctorProfile || !editDocName.trim()) {
+      alert(lang === 'fr' ? 'Le nom du médecin est requis.' : 'اسم الطبيب مطلوب.', 'error');
+      return;
+    }
+
+    setSavingDoctorEdit(true);
+    try {
+      const syncResult = await syncDoctorProfileEverywhere({
+        primaryDoctorId: editingDoctorProfile.uid,
+        oldEmail: editingDoctorProfile.email,
+        oldPhone: editingDoctorProfile.phone,
+        fallbackCreatedAt: editingDoctorProfile.createdAt,
+        updates: {
+          name: editDocName.trim(),
+          email: editDocEmail.trim() || undefined,
+          phone: editDocPhone.trim(),
+          clinicName: editDocClinic.trim(),
+          location: editDocLocation.trim(),
+          wilayaCode: editingDoctorProfile.wilayaCode,
+          wilayaName: editingDoctorProfile.wilayaName,
+          communeName: editingDoctorProfile.communeName,
+          communeNameAscii: editingDoctorProfile.communeNameAscii
+        }
+      });
+
+      await logActivity(
+        currentUser,
+        'Modification profil médecin',
+        'user',
+        `Mis à jour et synchronisé les infos du Dr. ${editDocName.trim()} (${syncResult.updatedUsersCount} compte, ${syncResult.updatedOrdersCount} commande(s))`,
+        editingDoctorProfile.uid
+      );
+
+      setEditingDoctorProfile(null);
+      alert(
+        lang === 'fr'
+          ? `Profil mis à jour et synchronisé partout (${syncResult.updatedOrdersCount} commande(s) actualisée(s)) !`
+          : `تم تحديث بيانات الطبيب ومزامنتها في كل الصفحات بنجاح (${syncResult.updatedOrdersCount} طلبية محدثة)!`,
+        'success'
+      );
+    } catch (err) {
+      console.error('Error updating doctor profile:', err);
+      alert(
+        lang === 'fr' ? 'Erreur lors de la mise à jour du profil.' : 'حدث خطأ أثناء تحديث بيانات الطبيب.',
+        'error'
+      );
+    } finally {
+      setSavingDoctorEdit(false);
     }
   };
 
@@ -2335,7 +2405,8 @@ export default function AdminDashboard({
                 const matchesStatus = orderStatusFilter === 'all' || order.status === orderStatusFilter;
                 if (!query) return matchesStatus;
 
-                const searchTarget = `${order.id} ${order.doctorName} ${order.doctorClinic} ${order.doctorPhone} ${order.doctorWilayaName || ''}`.toLowerCase();
+                const liveDoc = doctorsByIdMap.get(order.userId);
+                const searchTarget = `${order.id} ${liveDoc?.name || order.doctorName} ${liveDoc?.clinicName || order.doctorClinic} ${liveDoc?.phone || order.doctorPhone} ${liveDoc?.email || ''} ${liveDoc?.wilayaName || order.doctorWilayaName || ''}`.toLowerCase();
                 return matchesStatus && searchTarget.includes(query);
               });
 
@@ -2402,7 +2473,9 @@ export default function AdminDashboard({
                               <span className="font-mono text-xs bg-slate-100 px-2 py-0.5 rounded-md font-bold text-slate-700">
                                 #{order.id ? order.id.slice(-8).toUpperCase() : 'N/A'}
                               </span>
-                              <h4 className="font-extrabold text-slate-900 text-base">{order.doctorName}</h4>
+                              <h4 className="font-extrabold text-slate-900 text-base">
+                                {doctorsByIdMap.get(order.userId)?.name || order.doctorName}
+                              </h4>
                               <span className={`text-xs font-extrabold px-2.5 py-0.5 rounded-full border ${statusBadgeColors[order.status]}`}>
                                 {lang === 'fr' ? statusLabels[order.status].fr : statusLabels[order.status].ar}
                               </span>
@@ -2413,9 +2486,17 @@ export default function AdminDashboard({
                               )}
                             </div>
                             <div className="flex items-center gap-4 text-xs text-slate-500 flex-wrap">
-                              <span>🏥 {order.doctorClinic}</span>
-                              <span>📞 {order.doctorPhone}</span>
-                              {order.doctorWilayaName && <span>📍 {order.doctorWilayaName} ({order.doctorCommuneName || ''})</span>}
+                              <span>🏥 {doctorsByIdMap.get(order.userId)?.clinicName || order.doctorClinic}</span>
+                              <span>📞 {doctorsByIdMap.get(order.userId)?.phone || order.doctorPhone}</span>
+                              {doctorsByIdMap.get(order.userId)?.email && (
+                                <span>✉️ {doctorsByIdMap.get(order.userId)?.email}</span>
+                              )}
+                              {(doctorsByIdMap.get(order.userId)?.wilayaName || order.doctorWilayaName) && (
+                                <span>
+                                  📍 {doctorsByIdMap.get(order.userId)?.wilayaName || order.doctorWilayaName} (
+                                  {doctorsByIdMap.get(order.userId)?.communeName || order.doctorCommuneName || ''})
+                                </span>
+                              )}
                               <span>🕒 {new Date(order.createdAt).toLocaleString(lang === 'fr' ? 'fr-FR' : 'ar-DZ')}</span>
                             </div>
                           </div>
@@ -3148,7 +3229,19 @@ export default function AdminDashboard({
                               </div>
                             </td>
                             <td className="py-3 font-mono text-[10px] text-slate-400 max-w-[120px] truncate">
-                              {docProfile.uid}
+                              <div className="flex items-center gap-1.5">
+                                {currentUser.role !== 'commercial' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenEditDoctorModal(docProfile)}
+                                    className="p-1.5 bg-sky-50 hover:bg-sky-100 text-sky-700 rounded-lg border border-sky-200 transition-colors cursor-pointer shrink-0"
+                                    title={lang === 'fr' ? 'Modifier infos & synchroniser partout' : 'تعديل بيانات الطبيب ومزامنتها في كل الصفحات'}
+                                  >
+                                    <Pencil size={13} />
+                                  </button>
+                                )}
+                                <span className="truncate">{docProfile.uid}</span>
+                              </div>
                             </td>
                           </tr>
                         ))}
@@ -3253,7 +3346,10 @@ export default function AdminDashboard({
                       const isApproved = req.status === 'approved';
                       const isRejected = req.status === 'rejected';
 
+                      const currentEmail = req.currentData?.email || req.doctorEmail || '';
+                      const requestedEmail = req.requestedChanges?.email || currentEmail;
                       const nameChanged = req.currentData?.name !== req.requestedChanges?.name;
+                      const emailChanged = Boolean(requestedEmail && currentEmail !== requestedEmail);
                       const phoneChanged = req.currentData?.phone !== req.requestedChanges?.phone;
                       const clinicChanged = req.currentData?.clinicName !== req.requestedChanges?.clinicName;
                       const locationChanged = req.currentData?.location !== req.requestedChanges?.location;
@@ -3327,6 +3423,16 @@ export default function AdminDashboard({
                                   <td className="py-2 px-3.5">
                                     <span className={`font-bold ${nameChanged ? 'text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200' : 'text-slate-800'}`}>
                                       {req.requestedChanges.name}
+                                    </span>
+                                  </td>
+                                </tr>
+                                {/* Email */}
+                                <tr className={emailChanged ? 'bg-amber-50/40' : ''}>
+                                  <td className="py-2 px-3.5 font-bold text-slate-700">{lang === 'fr' ? 'Email' : 'البريد الإلكتروني'}</td>
+                                  <td className="py-2 px-3.5 text-slate-500 font-mono">{currentEmail || '—'}</td>
+                                  <td className="py-2 px-3.5">
+                                    <span className={`font-bold font-mono ${emailChanged ? 'text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200' : 'text-slate-800'}`}>
+                                      {requestedEmail || '—'}
                                     </span>
                                   </td>
                                 </tr>
@@ -3404,6 +3510,25 @@ export default function AdminDashboard({
                               </button>
                             </div>
                           )}
+
+                          {/* Action Button for Approved Requests: Re-sync across all pages (Client Situation, Orders, Returns, Messages) */}
+                          {isApproved && (
+                            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
+                              <button
+                                type="button"
+                                onClick={() => handleResyncApprovedProfileRequest(req)}
+                                disabled={processingProfileRequestId === req.id}
+                                className="flex items-center gap-1.5 bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200 font-extrabold text-xs px-3.5 py-2 rounded-xl transition-all cursor-pointer disabled:opacity-50"
+                              >
+                                <RefreshCw size={13} className={processingProfileRequestId === req.id ? 'animate-spin' : ''} />
+                                <span>
+                                  {lang === 'fr'
+                                    ? 'Synchroniser ces infos sur toutes les pages'
+                                    : 'مزامنة هذه البيانات في كل الصفحات (وضعية الزبون، الطلبيات، الفواتير)'}
+                                </span>
+                              </button>
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -3475,6 +3600,110 @@ export default function AdminDashboard({
                 </button>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Direct Doctor Profile Edit Modal (Syncs Everywhere) */}
+      {editingDoctorProfile && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl w-full max-w-md shadow-2xl border border-slate-100 overflow-hidden" dir={lang === 'ar' ? 'rtl' : 'ltr'}>
+            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 bg-slate-50">
+              <h3 className="font-extrabold text-slate-800 text-sm md:text-base flex items-center gap-2">
+                <Pencil size={17} className="text-brand-cyan" />
+                <span>
+                  {lang === 'fr'
+                    ? 'Modifier & Synchroniser le Profil Médecin'
+                    : 'تعديل بيانات الطبيب (مزامنة شاملة)'}
+                </span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingDoctorProfile(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-600 rounded-lg hover:bg-slate-200/60 transition-colors cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveDirectDoctorEdit} className="p-6 space-y-3.5">
+              <p className="text-[11px] bg-sky-50 border border-sky-200 text-sky-800 rounded-xl p-2.5 font-semibold">
+                {lang === 'fr'
+                  ? 'Les modifications seront automatiquement appliquées sur toutes les pages : Situation client, Commandes, Factures, Retours et Messages.'
+                  : 'سيتم تطبيق التعديلات تلقائياً في كل الصفحات: وضعية الزبون، الطلبيات، الفواتير، المرتجعات والرسائل.'}
+              </p>
+
+              <div className="space-y-1">
+                <label className="text-xs font-bold text-slate-600">{getTranslation(lang, 'name')}</label>
+                <input
+                  type="text"
+                  required
+                  value={editDocName}
+                  onChange={(e) => setEditDocName(e.target.value)}
+                  className="w-full bg-slate-50 border border-slate-200 rounded-xl py-2.5 px-3.5 text-sm font-bold text-slate-900 focus:outline-hidden focus:border-brand-cyan"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-xs font-bold text-slate-600">{lang === 'fr' ? 'Email' : 'البريد الإلكتروني'}</label>
+                <input
+                  type="email"
+                  value={editDocEmail}
+                  onChange={(e) => setEditDocEmail(e.target.value)}
+                  dir="ltr"
+                  className="w-full bg-slate-50 border border-slate-200 rounded-xl py-2.5 px-3.5 text-sm font-mono font-bold text-slate-900 focus:outline-hidden focus:border-brand-cyan"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-xs font-bold text-slate-600">{getTranslation(lang, 'phone')}</label>
+                <input
+                  type="text"
+                  value={editDocPhone}
+                  onChange={(e) => setEditDocPhone(e.target.value)}
+                  dir="ltr"
+                  className="w-full bg-slate-50 border border-slate-200 rounded-xl py-2.5 px-3.5 text-sm font-mono font-bold text-slate-900 focus:outline-hidden focus:border-brand-cyan"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-xs font-bold text-slate-600">{getTranslation(lang, 'clinicName')}</label>
+                <input
+                  type="text"
+                  value={editDocClinic}
+                  onChange={(e) => setEditDocClinic(e.target.value)}
+                  className="w-full bg-slate-50 border border-slate-200 rounded-xl py-2.5 px-3.5 text-sm font-bold text-slate-900 focus:outline-hidden focus:border-brand-cyan"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="text-xs font-bold text-slate-600">{getTranslation(lang, 'location')}</label>
+                <input
+                  type="text"
+                  value={editDocLocation}
+                  onChange={(e) => setEditDocLocation(e.target.value)}
+                  className="w-full bg-slate-50 border border-slate-200 rounded-xl py-2.5 px-3.5 text-sm font-bold text-slate-900 focus:outline-hidden focus:border-brand-cyan"
+                />
+              </div>
+
+              <div className="flex gap-2.5 pt-3 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setEditingDoctorProfile(null)}
+                  className="flex-1 py-2.5 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs cursor-pointer"
+                >
+                  {lang === 'fr' ? 'Annuler' : 'إلغاء'}
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingDoctorEdit}
+                  className="flex-1 py-2.5 px-4 rounded-xl bg-brand-cyan hover:bg-brand-cyan/90 text-white font-black text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {savingDoctorEdit ? <Loader2 size={15} className="animate-spin" /> : <Save size={15} />}
+                  <span>{lang === 'fr' ? 'Enregistrer & Synchroniser' : 'حفظ ومزامنة في كل الصفحات'}</span>
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}
@@ -3622,8 +3851,8 @@ export default function AdminDashboard({
                       return (
                         <tr key={order.id} className="hover:bg-slate-50/50 transition-colors">
                           <td className="py-4">
-                            <p className="font-bold text-slate-900">{order.doctorName}</p>
-                            <p className="text-xs text-slate-400">{order.doctorClinic}</p>
+                            <p className="font-bold text-slate-900">{orderDocProfile?.name || order.doctorName}</p>
+                            <p className="text-xs text-slate-400">{orderDocProfile?.clinicName || order.doctorClinic}</p>
                             {extraDays > 0 && (
                               <span className="inline-block mt-0.5 text-[10px] font-extrabold text-blue-700 bg-blue-50 px-1.5 py-0.2 rounded border border-blue-200">
                                 {lang === 'fr' ? `+${extraDays}j de grâce` : `+${extraDays} أيام مهلة`}
