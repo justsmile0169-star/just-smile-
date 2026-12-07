@@ -1,5 +1,6 @@
 import {
   collection,
+  deleteDoc,
   doc,
   getDocs,
   query,
@@ -300,5 +301,144 @@ export async function syncDoctorProfileEverywhere(
     updatedReturnsCount,
     updatedMessagesCount,
     updatedRequestsCount
+  };
+}
+
+export interface MergeDuplicateDoctorResult {
+  merged: boolean;
+  reason?: string;
+  movedOrders: number;
+  movedPayments: number;
+  movedReturns: number;
+  movedRequests: number;
+  movedMessages: number;
+  deletedUserDocId?: string;
+}
+
+/**
+ * Safely merges a duplicate doctor document (`removeUid`) into the primary doctor document
+ * (`keepUid` — the account that holds the transactions) and deletes the duplicate from `users`.
+ *
+ * When `requireEmptyRemoveAccount` is true (default for automatic background deduplication),
+ * this function verifies directly against Firestore that `removeUid` has 0 orders, 0 payments,
+ * and 0 returns while `keepUid` has at least 1 transaction before deleting `removeUid`.
+ */
+export async function mergeDuplicateDoctorAccount(
+  keepUid: string,
+  removeUid: string,
+  options: { requireEmptyRemoveAccount?: boolean } = {}
+): Promise<MergeDuplicateDoctorResult> {
+  const { requireEmptyRemoveAccount = true } = options;
+
+  if (!keepUid || !removeUid || keepUid === removeUid) {
+    return {
+      merged: false,
+      reason: 'invalid_uids',
+      movedOrders: 0,
+      movedPayments: 0,
+      movedReturns: 0,
+      movedRequests: 0,
+      movedMessages: 0
+    };
+  }
+
+  // Verify live Firestore transactions for both accounts
+  const [
+    removeOrdersSnap,
+    removePaymentsSnap,
+    removeReturnsSnap,
+    keepOrdersSnap,
+    keepPaymentsSnap,
+    keepReturnsSnap
+  ] = await Promise.all([
+    getDocs(query(collection(db, 'orders'), where('userId', '==', removeUid))),
+    getDocs(query(collection(db, 'payments'), where('userId', '==', removeUid))),
+    getDocs(query(collection(db, 'returns'), where('userId', '==', removeUid))),
+    getDocs(query(collection(db, 'orders'), where('userId', '==', keepUid))),
+    getDocs(query(collection(db, 'payments'), where('userId', '==', keepUid))),
+    getDocs(query(collection(db, 'returns'), where('userId', '==', keepUid)))
+  ]);
+
+  const removeTxCount = removeOrdersSnap.size + removePaymentsSnap.size + removeReturnsSnap.size;
+  const keepTxCount = keepOrdersSnap.size + keepPaymentsSnap.size + keepReturnsSnap.size;
+
+  if (requireEmptyRemoveAccount && (removeTxCount > 0 || keepTxCount === 0)) {
+    return {
+      merged: false,
+      reason: removeTxCount > 0 ? 'remove_account_has_transactions' : 'keep_account_empty',
+      movedOrders: 0,
+      movedPayments: 0,
+      movedReturns: 0,
+      movedRequests: 0,
+      movedMessages: 0
+    };
+  }
+
+  // Move any orders / payments / returns from removeUid -> keepUid (safety net if manual merge)
+  const movedOrders = await commitBatchedUpdates(
+    removeOrdersSnap.docs.map((d) => ({ ref: d.ref, data: { userId: keepUid } }))
+  );
+  const movedPayments = await commitBatchedUpdates(
+    removePaymentsSnap.docs.map((d) => ({ ref: d.ref, data: { userId: keepUid } }))
+  );
+  const movedReturns = await commitBatchedUpdates(
+    removeReturnsSnap.docs.map((d) => ({ ref: d.ref, data: { userId: keepUid } }))
+  );
+
+  // Move any profile_update_requests, admin_messages, notifications to keepUid
+  let movedRequests = 0;
+  try {
+    const reqSnap = await getDocs(
+      query(collection(db, 'profile_update_requests'), where('doctorId', '==', removeUid))
+    );
+    movedRequests = await commitBatchedUpdates(
+      reqSnap.docs.map((d) => ({ ref: d.ref, data: { doctorId: keepUid } }))
+    );
+  } catch (err) {
+    console.warn('Could not migrate profile_update_requests during merge:', err);
+  }
+
+  let movedMessages = 0;
+  try {
+    const msgSnap = await getDocs(
+      query(collection(db, 'admin_messages'), where('doctorId', '==', removeUid))
+    );
+    movedMessages = await commitBatchedUpdates(
+      msgSnap.docs.map((d) => ({ ref: d.ref, data: { doctorId: keepUid } }))
+    );
+  } catch (err) {
+    console.warn('Could not migrate admin_messages during merge:', err);
+  }
+
+  try {
+    const notifSnap = await getDocs(
+      query(collection(db, 'notifications'), where('userId', '==', removeUid))
+    );
+    await commitBatchedUpdates(
+      notifSnap.docs.map((d) => ({ ref: d.ref, data: { userId: keepUid } }))
+    );
+  } catch (err) {
+    console.warn('Could not migrate notifications during merge:', err);
+  }
+
+  // Delete the duplicate user document(s) in `users` matching removeUid
+  const allUsersSnap = await getDocs(collection(db, 'users'));
+  let deletedUserDocId: string | undefined;
+  for (const d of allUsersSnap.docs) {
+    const data = d.data() || {};
+    if ((d.id === removeUid || data.uid === removeUid) && d.id !== keepUid && data.uid !== keepUid) {
+      await deleteDoc(d.ref);
+      deletedUserDocId = d.id;
+    }
+  }
+
+  return {
+    merged: true,
+    movedOrders,
+    movedPayments,
+    movedReturns,
+    movedRequests,
+    movedMessages,
+    deletedUserDocId
   };
 }

@@ -10,7 +10,7 @@ import { hasPermission } from '../utils/permissions';
 import { ensureStaffFirebaseAuth, syncStaffDirectory } from '../utils/staffAuth';
 import { logActivity } from '../utils/activityLogger';
 import { deleteProductFully, findProductByCode } from '../utils/productFirestore';
-import { syncDoctorProfileEverywhere } from '../utils/syncDoctorProfileAcrossApp';
+import { syncDoctorProfileEverywhere, mergeDuplicateDoctorAccount } from '../utils/syncDoctorProfileAcrossApp';
 import { playScanBeep } from '../utils/barcodeGenerator';
 import { LinearBarcodeSvg } from './BarcodePrintView';
 import BarcodeScanner from './BarcodeScanner';
@@ -324,6 +324,159 @@ export default function AdminDashboard({
 
     runAutoReconcile();
   }, [currentUser.role, profileUpdateRequestsList, usersList]);
+
+  // --- Automatic & Manual Duplicate Doctor Deduplication (Keeps account with transactions, removes empty twin) ---
+  const autoDeduplicatedUidsRef = useRef<Set<string>>(new Set());
+  const [mergingDuplicateUid, setMergingDuplicateUid] = useState<string | null>(null);
+
+  const duplicateDoctorPairs = useMemo(() => {
+    const activeDoctors = (usersList || []).filter(
+      (u) => !u.isDeleted && u.role === 'doctor' && u.clinicName !== 'Staff'
+    );
+    if (activeDoctors.length < 2) return [];
+
+    const norm = (s?: string) => (s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const normPhone = (s?: string) => {
+      const d = (s || '').replace(/\D/g, '');
+      return d.length >= 9 ? d.slice(-9) : d;
+    };
+
+    const txCountByUid = new Map<string, number>();
+    const bump = (uid?: string) => {
+      if (!uid) return;
+      txCountByUid.set(uid, (txCountByUid.get(uid) || 0) + 1);
+    };
+    (ordersList || []).forEach((o) => bump(o.userId));
+    (paymentsList || []).forEach((p) => bump(p.userId));
+    (returnsList || []).forEach((r) => bump(r.userId));
+
+    // Group doctors sharing identical normalized email OR identical normalized (name + phone)
+    const groups = new Map<string, UserProfile[]>();
+    for (const d of activeDoctors) {
+      const emailKey = norm(d.email);
+      const phoneKey = normPhone(d.phone);
+      const nameKey = norm(d.name);
+      const key =
+        emailKey
+          ? `email:${emailKey}`
+          : phoneKey.length >= 8 && nameKey
+          ? `namephone:${nameKey}|${phoneKey}`
+          : '';
+      if (!key) continue;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key)!.push(d);
+    }
+
+    const pairs: Array<{
+      keep: UserProfile;
+      remove: UserProfile;
+      keepTxCount: number;
+      removeTxCount: number;
+      isExactIdenticalEmptyTwin: boolean;
+    }> = [];
+
+    groups.forEach((groupDocs) => {
+      if (groupDocs.length < 2) return;
+      // Sort descending by transaction count (keep the one with most transactions)
+      const sorted = [...groupDocs].sort((a, b) => {
+        const diff = (txCountByUid.get(b.uid) || 0) - (txCountByUid.get(a.uid) || 0);
+        if (diff !== 0) return diff;
+        return (a.createdAt || '').localeCompare(b.createdAt || '');
+      });
+      const keep = sorted[0];
+      const keepTxCount = txCountByUid.get(keep.uid) || 0;
+
+      for (let i = 1; i < sorted.length; i++) {
+        const remove = sorted[i];
+        if (remove.uid === keep.uid) continue;
+        const removeTxCount = txCountByUid.get(remove.uid) || 0;
+
+        const sameName = norm(keep.name) === norm(remove.name) && norm(keep.name).length > 0;
+        const sameEmail = norm(keep.email) === norm(remove.email) && norm(keep.email).length > 0;
+        const samePhone = normPhone(keep.phone) === normPhone(remove.phone) && normPhone(keep.phone).length >= 8;
+
+        pairs.push({
+          keep,
+          remove,
+          keepTxCount,
+          removeTxCount,
+          isExactIdenticalEmptyTwin: sameName && sameEmail && samePhone && keepTxCount > 0 && removeTxCount === 0
+        });
+      }
+    });
+
+    return pairs;
+  }, [usersList, ordersList, paymentsList, returnsList]);
+
+  useEffect(() => {
+    if (currentUser.role !== 'admin' || duplicateDoctorPairs.length === 0) return;
+
+    const autoMergeEmptyTwins = async () => {
+      for (const pair of duplicateDoctorPairs) {
+        if (!pair.isExactIdenticalEmptyTwin) continue;
+        if (autoDeduplicatedUidsRef.current.has(pair.remove.uid)) continue;
+        autoDeduplicatedUidsRef.current.add(pair.remove.uid);
+
+        try {
+          const res = await mergeDuplicateDoctorAccount(pair.keep.uid, pair.remove.uid, {
+            requireEmptyRemoveAccount: true
+          });
+          if (res.merged) {
+            await logActivity(
+              currentUser,
+              'Fusion automatique compte médecin dupliqué',
+              'user',
+              `Supprimé le doublon vide (${pair.remove.uid}) du Dr. ${pair.keep.name} et conservé le compte actif (${pair.keep.uid})`,
+              pair.keep.uid
+            ).catch(() => {});
+          }
+        } catch (err) {
+          console.warn('Auto-deduplicate empty doctor twin notice:', err);
+        }
+      }
+    };
+
+    autoMergeEmptyTwins();
+  }, [currentUser, duplicateDoctorPairs]);
+
+  const handleManualMergeDuplicateDoctor = async (keep: UserProfile, remove: UserProfile) => {
+    const ok = await confirm(
+      lang === 'fr'
+        ? `Fusionner le compte dupliqué (${remove.uid}) dans le compte principal (${keep.uid}) du Dr. ${keep.name} ? Toutes les transactions seront conservées sur ${keep.uid} et le doublon sera supprimé.`
+        : `هل تريد دمج الحساب المكرر (${remove.uid}) داخل الحساب الرئيسي (${keep.uid}) للطبيب ${keep.name}؟ سيتم الإبقاء على جميع المعاملات في الحساب الرئيسي وحذف الحساب المكرر نهائياً.`
+    );
+    if (!ok) return;
+
+    setMergingDuplicateUid(remove.uid);
+    try {
+      const res = await mergeDuplicateDoctorAccount(keep.uid, remove.uid, {
+        requireEmptyRemoveAccount: false
+      });
+      if (res.merged) {
+        await logActivity(
+          currentUser,
+          'Fusion compte médecin dupliqué',
+          'user',
+          `Fusionné le doublon (${remove.uid}) dans le compte principal (${keep.uid}) du Dr. ${keep.name}`,
+          keep.uid
+        ).catch(() => {});
+        alert(
+          lang === 'fr'
+            ? `Doublon supprimé et fusionné avec succès dans le compte ${keep.uid} !`
+            : `تم دمج وحذف الحساب المكرر (${remove.uid}) بنجاح والإبقاء على الحساب الرئيسي (${keep.uid})!`,
+          'success'
+        );
+      }
+    } catch (err) {
+      console.error('Error merging duplicate doctor account:', err);
+      alert(
+        lang === 'fr' ? 'Erreur lors de la fusion du doublon.' : 'حدث خطأ أثناء دمج الحساب المكرر.',
+        'error'
+      );
+    } finally {
+      setMergingDuplicateUid(null);
+    }
+  };
 
   const handleApproveProfileRequest = async (req: ProfileUpdateRequest) => {
     const confirmed = await confirm(
@@ -3229,6 +3382,53 @@ export default function AdminDashboard({
           {/* VIEW 1: All Registered Doctors */}
           {doctorSubView === 'all' && (
             <div className="space-y-4">
+              {/* Duplicate Doctor Accounts Detector Banner (Admin Only) */}
+              {currentUser.role === 'admin' && duplicateDoctorPairs.length > 0 && (
+                <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 space-y-2.5">
+                  <div className="flex items-center gap-2 text-amber-900 font-black text-xs">
+                    <AlertTriangle size={16} className="text-amber-600 shrink-0" />
+                    <span>
+                      {lang === 'fr'
+                        ? `Comptes médecins en double détectés (${duplicateDoctorPairs.length}) — Cliquez pour conserver uniquement le compte avec transactions`
+                        : `تم اكتشاف حسابات أطباء مكررة (${duplicateDoctorPairs.length}) — يمكنك دمجها والإبقاء على الحساب الذي يحتوي على المعاملات فقط`}
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    {duplicateDoctorPairs.map((pair) => (
+                      <div
+                        key={`${pair.keep.uid}_${pair.remove.uid}`}
+                        className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-white border border-amber-200/80 rounded-xl px-3.5 py-2.5 text-xs"
+                      >
+                        <div className="space-y-0.5">
+                          <p className="font-extrabold text-slate-900">
+                            {pair.keep.name} <span className="font-mono text-[11px] text-slate-500">({pair.keep.email})</span>
+                          </p>
+                          <p className="text-[11px] text-slate-600">
+                            <span className="text-emerald-700 font-bold">
+                              {lang === 'fr' ? 'Conservé' : 'الحساب الرئيسي'}: <span className="font-mono">{pair.keep.uid}</span> ({pair.keepTxCount} {lang === 'fr' ? 'opérations' : 'معاملات'})
+                            </span>
+                            {' • '}
+                            <span className="text-rose-600 font-bold">
+                              {lang === 'fr' ? 'Doublon à supprimer' : 'الحساب المكرر'}: <span className="font-mono">{pair.remove.uid}</span> ({pair.removeTxCount} {lang === 'fr' ? 'opérations' : 'معاملات'})
+                            </span>
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleManualMergeDuplicateDoctor(pair.keep, pair.remove)}
+                          disabled={mergingDuplicateUid === pair.remove.uid}
+                          className="shrink-0 bg-amber-600 hover:bg-amber-700 text-white font-black text-xs px-3.5 py-2 rounded-xl transition-all cursor-pointer disabled:opacity-50"
+                        >
+                          {mergingDuplicateUid === pair.remove.uid
+                            ? (lang === 'fr' ? 'Fusion...' : 'جاري الدمج...')
+                            : (lang === 'fr' ? 'Fusionner & Supprimer doublon' : 'دمج وحذف الحساب المكرر')}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <input
                 type="text"
                 value={doctorSearchQuery}
