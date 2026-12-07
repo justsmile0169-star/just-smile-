@@ -371,7 +371,7 @@ export default function App() {
                   phone: '',
                   location: '',
                   allowCreditPayment: true,
-                  status: 'approved',
+                  status: 'active',
                   createdAt: new Date().toISOString()
                 };
                 await setDoc(doc(db, 'users', firebaseUser.uid), defaultDoctorProfile);
@@ -886,8 +886,9 @@ export default function App() {
       const usersQuery = collection(db, 'users');
       const unsubscribeUsers = onSnapshot(usersQuery, (snapshot) => {
         const items: UserProfile[] = [];
-        snapshot.forEach((doc) => {
-          items.push(doc.data() as UserProfile);
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data() as UserProfile;
+          items.push({ ...data, uid: data.uid || docSnap.id });
         });
         setUsersList(items);
       }, (err) => {

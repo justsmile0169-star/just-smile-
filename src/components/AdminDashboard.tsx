@@ -236,8 +236,7 @@ export default function AdminDashboard({
 
     setProcessingProfileRequestId(req.id);
     try {
-      // 1. Update doctor profile document in `users`
-      await updateDoc(doc(db, 'users', req.doctorId), cleanFirestoreData({
+      const profileUpdates = cleanFirestoreData({
         name: req.requestedChanges.name,
         phone: req.requestedChanges.phone,
         clinicName: req.requestedChanges.clinicName,
@@ -246,7 +245,69 @@ export default function AdminDashboard({
         wilayaName: req.requestedChanges.wilayaName,
         communeName: req.requestedChanges.communeName,
         communeNameAscii: req.requestedChanges.communeNameAscii
-      }));
+      });
+
+      // 1. Resolve the doctor's actual document in `users` (by doc ID, uid field, email, or phone)
+      let targetUserDocRef = doc(db, 'users', req.doctorId);
+      let targetDocExists = false;
+
+      const directSnap = await getDoc(targetUserDocRef);
+      if (directSnap.exists()) {
+        targetDocExists = true;
+      } else {
+        const usersCol = collection(db, 'users');
+
+        // Fallback 1: query by `uid` field
+        const byUidSnap = await getDocs(query(usersCol, where('uid', '==', req.doctorId)));
+        if (!byUidSnap.empty) {
+          targetUserDocRef = byUidSnap.docs[0].ref;
+          targetDocExists = true;
+        }
+
+        // Fallback 2: query by `email` (exact or lowercase)
+        if (!targetDocExists && req.doctorEmail?.trim()) {
+          const rawEmail = req.doctorEmail.trim();
+          const lowerEmail = rawEmail.toLowerCase();
+          let byEmailSnap = await getDocs(query(usersCol, where('email', '==', rawEmail)));
+          if (byEmailSnap.empty && lowerEmail !== rawEmail) {
+            byEmailSnap = await getDocs(query(usersCol, where('email', '==', lowerEmail)));
+          }
+          if (!byEmailSnap.empty) {
+            targetUserDocRef = byEmailSnap.docs[0].ref;
+            targetDocExists = true;
+          }
+        }
+
+        // Fallback 3: query by `phone`
+        if (!targetDocExists && req.doctorPhone?.trim()) {
+          const byPhoneSnap = await getDocs(query(usersCol, where('phone', '==', req.doctorPhone.trim())));
+          if (!byPhoneSnap.empty) {
+            targetUserDocRef = byPhoneSnap.docs[0].ref;
+            targetDocExists = true;
+          }
+        }
+      }
+
+      if (targetDocExists) {
+        await updateDoc(targetUserDocRef, profileUpdates);
+      } else {
+        // Doctor document is missing from `users`: recreate it cleanly at `users/{doctorId}`
+        await setDoc(
+          doc(db, 'users', req.doctorId),
+          cleanFirestoreData({
+            uid: req.doctorId,
+            email: req.doctorEmail || '',
+            role: 'doctor',
+            status: 'active',
+            isProfileComplete: true,
+            allowCreditPayment: true,
+            createdAt: req.createdAt || new Date().toISOString(),
+            ...profileUpdates
+          }),
+          { merge: true }
+        );
+        targetUserDocRef = doc(db, 'users', req.doctorId);
+      }
 
       // 2. Mark request as approved
       await updateDoc(doc(db, 'profile_update_requests', req.id), {
@@ -258,7 +319,7 @@ export default function AdminDashboard({
 
       // 3. Send notification to doctor
       await addDoc(collection(db, 'notifications'), {
-        userId: req.doctorId,
+        userId: targetUserDocRef.id,
         titleFr: 'Demande de modification acceptée !',
         titleAr: 'تمت الموافقة على طلب تعديل الملف الشخصي!',
         messageFr: 'Votre demande de modification de coordonnées a été validée et votre profil est maintenant mis à jour.',
@@ -273,7 +334,7 @@ export default function AdminDashboard({
         currentUser,
         'Approbation modification profil médecin',
         'profile_request',
-        `Approbation des modifications pour le Dr. ${req.doctorName} (UID: ${req.doctorId})`,
+        `Approbation des modifications pour le Dr. ${req.doctorName} (UID: ${targetUserDocRef.id})`,
         req.id
       );
 
@@ -283,12 +344,17 @@ export default function AdminDashboard({
           : 'تم قبول التعديلات وتحديث الملف الشخصي للطبيب بنجاح!',
         'success'
       );
-    } catch (err) {
+    } catch (err: any) {
       console.error('Approve profile request error:', err);
+      const isPermErr = err?.code === 'permission-denied';
       alert(
-        lang === 'fr'
-          ? 'Erreur lors de l\'approbation de la demande.'
-          : 'حدث خطأ أثناء الموافقة على طلب التعديل.',
+        isPermErr
+          ? (lang === 'fr'
+              ? 'Le document de ce médecin est introuvable dans "users" et les règles Firestore bloquent sa recréation. Déployez firestore.rules ou rejetez cette demande.'
+              : 'وثيقة حساب هذا الطبيب غير موجودة في قاعدة البيانات (users) وقواعد الحماية تمنع إعادة إنشائها تلقائياً. يرجى تحديث قواعد Firestore أو رفض هذا الطلب.')
+          : (lang === 'fr'
+              ? 'Erreur lors de l\'approbation de la demande.'
+              : 'حدث خطأ أثناء الموافقة على طلب التعديل.'),
         'error'
       );
     } finally {

@@ -48,9 +48,10 @@ service cloud.firestore {
                       request.resource.data.role == 'doctor' &&
                       request.resource.data.status in ['pending', 'active'];
 
-      // Only Admin can create staff accounts (admin, manager, cashier, accountant, commercial)
-      allow create: if isAdmin() &&
-                      request.resource.data.role in ['admin', 'manager', 'cashier', 'accountant', 'commercial'];
+      // Only Admin can create staff or doctor accounts, and Manager can recreate/create doctor profiles
+      allow create: if (isAdmin() &&
+                        request.resource.data.role in ['admin', 'manager', 'cashier', 'accountant', 'commercial', 'doctor']) ||
+                       (isManagerOrAdmin() && request.resource.data.role == 'doctor');
 
       // Allow update:
       // 1. Admin can update any profile (including role, credit status, grace days, etc.)
