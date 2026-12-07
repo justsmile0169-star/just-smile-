@@ -5,6 +5,7 @@ import { auth, db } from '../firebase';
 import { Language, getTranslation } from '../translations';
 import { UserProfile } from '../types';
 import { signInStaff, saveStaffSession, checkStaffDirectoryEmail } from '../utils/staffAuth';
+import { tryDoctorOverrideSignIn } from '../utils/doctorAuthManager';
 import {
   getWilayas, getCommunesByWilaya, isFreeDelivery,
   WilayaOption, CommuneOption,
@@ -176,6 +177,23 @@ export default function AuthView({ lang, currentUser, onAuthSuccess }: AuthViewP
           }
         }
 
+        // 1b. Check if an Admin-set password override exists for this doctor email
+        const overrideRes = await tryDoctorOverrideSignIn(emailLower, password);
+        if (overrideRes.handled) {
+          if (overrideRes.user) {
+            onAuthSuccess(overrideRes.user);
+            setLoading(false);
+            return;
+          }
+          if (overrideRes.error === 'rejected') {
+            setErrorMsg(lang === 'fr' ? 'Votre compte a été refusé.' : 'تم رفض حسابك. يرجى الاتصال بالدعم الفني.');
+          } else {
+            setErrorMsg(lang === 'fr' ? 'E-mail ou mot de passe incorrect.' : 'البريد الإلكتروني أو كلمة المرور غير صحيحة.');
+          }
+          setLoading(false);
+          return;
+        }
+
         try {
           // 2. Primary Firebase Auth path (for Doctors & direct Firebase Auth Admin accounts)
           const userCredential = await signInWithEmailAndPassword(auth, emailTrimmed, password);
@@ -195,7 +213,7 @@ export default function AuthView({ lang, currentUser, onAuthSuccess }: AuthViewP
               phone: '',
               location: '',
               allowCreditPayment: true,
-              status: 'approved',
+              status: 'active',
               createdAt: new Date().toISOString()
             };
             setDoc(doc(db, 'users', userCredential.user.uid), doctorProfile).catch(console.error);

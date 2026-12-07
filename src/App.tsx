@@ -299,10 +299,22 @@ export default function App() {
 
       setLoadingUser(true);
       if (firebaseUser) {
+        // Resolve linked primary doctor UID if this Firebase Auth session is an Admin-reset auth alias
+        let resolvedProfileUid = firebaseUser.uid;
+        try {
+          const linkSnap = await getDoc(doc(db, 'doctor_auth_links', firebaseUser.uid));
+          if (linkSnap.exists() && linkSnap.data()?.primaryUid) {
+            resolvedProfileUid = linkSnap.data().primaryUid;
+          }
+        } catch {
+          // Standard account without alias link
+        }
+
         // Subscribe to real-time updates for the user profile document
-        unsubscribeDoc = onSnapshot(doc(db, 'users', firebaseUser.uid), async (docSnap) => {
+        unsubscribeDoc = onSnapshot(doc(db, 'users', resolvedProfileUid), async (docSnap) => {
           if (docSnap.exists()) {
-            const profile = docSnap.data() as UserProfile;
+            const rawProfile = docSnap.data() as UserProfile;
+            const profile: UserProfile = { ...rawProfile, uid: rawProfile.uid || resolvedProfileUid };
 
             // If doctor has NOT completed profile details (for Google signups)
             if (profile.role === 'doctor' && profile.isProfileComplete === false) {
@@ -315,7 +327,7 @@ export default function App() {
             // If the doctor is pending, auto-approve them (as per client request for automatic confirmation)
             if (profile.role === 'doctor' && profile.status === 'pending') {
               profile.status = 'active';
-              await updateDoc(doc(db, 'users', firebaseUser.uid), { status: 'active' }).catch(console.error);
+              await updateDoc(doc(db, 'users', resolvedProfileUid), { status: 'active' }).catch(console.error);
             }
 
             // Block pending/rejected doctors — sign them out immediately

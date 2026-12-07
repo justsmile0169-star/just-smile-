@@ -11,6 +11,7 @@ import { ensureStaffFirebaseAuth, syncStaffDirectory } from '../utils/staffAuth'
 import { logActivity } from '../utils/activityLogger';
 import { deleteProductFully, findProductByCode } from '../utils/productFirestore';
 import { syncDoctorProfileEverywhere, mergeDuplicateDoctorAccount } from '../utils/syncDoctorProfileAcrossApp';
+import { adminSetDoctorPassword, migrateDoctorLoginOverrideEmail, sendDoctorPasswordResetLink } from '../utils/doctorAuthManager';
 import { playScanBeep } from '../utils/barcodeGenerator';
 import { LinearBarcodeSvg } from './BarcodePrintView';
 import BarcodeScanner from './BarcodeScanner';
@@ -24,8 +25,8 @@ import {
   Trash2, Plus, Edit3, Check, X, FileSpreadsheet, Percent, Heart, ShieldAlert,
   Settings, Save, FileText, Stethoscope, ClipboardList, BarChart3, Wallet,
   History, Shield, Cloud, ImageIcon, Search, MessageSquare, Truck, Megaphone, Printer, Loader2, MapPin,
-  ShoppingBag, ShoppingCart, Layers, Sliders, Eye, RefreshCw, Upload, Pencil, Clock, CheckCircle2, XCircle, User,
-  ScanBarcode, Camera
+  ShoppingBag, ShoppingCart, Layers, Sliders, Eye, EyeOff, RefreshCw, Upload, Pencil, Clock, CheckCircle2, XCircle, User,
+  ScanBarcode, Camera, Key, Copy, Mail
 } from 'lucide-react';
 
 // Lazy load heavy admin sub-components
@@ -662,13 +663,16 @@ export default function AdminDashboard({
     }
   };
 
-  // --- Direct Doctor Profile Edit (Admin / Manager) with Global Cascade ---
+  // --- Direct Doctor Profile Edit (Admin / Manager) with Global Cascade & Password Change ---
   const [editingDoctorProfile, setEditingDoctorProfile] = useState<UserProfile | null>(null);
   const [editDocName, setEditDocName] = useState('');
   const [editDocEmail, setEditDocEmail] = useState('');
   const [editDocPhone, setEditDocPhone] = useState('');
   const [editDocClinic, setEditDocClinic] = useState('');
   const [editDocLocation, setEditDocLocation] = useState('');
+  const [editDocNewPassword, setEditDocNewPassword] = useState('');
+  const [showEditDocPassword, setShowEditDocPassword] = useState(false);
+  const [sendingResetEmail, setSendingResetEmail] = useState(false);
   const [savingDoctorEdit, setSavingDoctorEdit] = useState(false);
 
   const handleOpenEditDoctorModal = (docProfile: UserProfile) => {
@@ -678,12 +682,74 @@ export default function AdminDashboard({
     setEditDocPhone(docProfile.phone || '');
     setEditDocClinic(docProfile.clinicName || '');
     setEditDocLocation(docProfile.location || '');
+    setEditDocNewPassword('');
+    setShowEditDocPassword(false);
+  };
+
+  const handleGenerateDoctorPassword = () => {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+    let pwd = '';
+    for (let i = 0; i < 8; i++) {
+      pwd += chars.charAt(Math.floor(Math.random() * chars.length));
+    }
+    setEditDocNewPassword(pwd);
+    setShowEditDocPassword(true);
+  };
+
+  const handleSendResetEmailToDoctor = async () => {
+    const targetEmail = (editDocEmail || editingDoctorProfile?.email || '').trim();
+    if (!targetEmail) {
+      alert(lang === 'fr' ? 'Veuillez saisir un email valide.' : 'يرجى إدخال بريد إلكتروني صالح أولاً.', 'error');
+      return;
+    }
+    setSendingResetEmail(true);
+    try {
+      await sendDoctorPasswordResetLink(targetEmail);
+      alert(
+        lang === 'fr'
+          ? `Lien de réinitialisation envoyé à ${targetEmail} !`
+          : `تم إرسال رابط إعادة تعيين كلمة المرور إلى البريد ${targetEmail} بنجاح!`,
+        'success'
+      );
+    } catch (err) {
+      console.error('Error sending reset email:', err);
+      alert(
+        lang === 'fr'
+          ? "Impossible d'envoyer le lien de réinitialisation à cet email."
+          : 'تعذر إرسال رابط إعادة التعيين إلى هذا البريد (تأكد من أنه مسجل مسبقاً).',
+        'error'
+      );
+    } finally {
+      setSendingResetEmail(false);
+    }
   };
 
   const handleSaveDirectDoctorEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingDoctorProfile || !editDocName.trim()) {
       alert(lang === 'fr' ? 'Le nom du médecin est requis.' : 'اسم الطبيب مطلوب.', 'error');
+      return;
+    }
+
+    const newPwd = editDocNewPassword.trim();
+    const targetEmail = (editDocEmail.trim() || editingDoctorProfile.email || '').trim();
+
+    if (newPwd && newPwd.length < 6) {
+      alert(
+        lang === 'fr'
+          ? 'Le nouveau mot de passe doit contenir au moins 6 caractères.'
+          : 'يجب أن تتكون كلمة المرور الجديدة من 6 أحرف على الأقل.',
+        'error'
+      );
+      return;
+    }
+    if (newPwd && !targetEmail) {
+      alert(
+        lang === 'fr'
+          ? "L'email du médecin est requis pour modifier son mot de passe."
+          : 'البريد الإلكتروني للطبيب مطلوب لتغيير كلمة المرور.',
+        'error'
+      );
       return;
     }
 
@@ -697,7 +763,7 @@ export default function AdminDashboard({
         fallbackCreatedAt: editingDoctorProfile.createdAt,
         updates: {
           name: editDocName.trim(),
-          email: editDocEmail.trim() || undefined,
+          email: targetEmail || undefined,
           phone: editDocPhone.trim(),
           clinicName: editDocClinic.trim(),
           location: editDocLocation.trim(),
@@ -708,19 +774,37 @@ export default function AdminDashboard({
         }
       });
 
+      let passwordUpdated = false;
+      if (newPwd) {
+        await adminSetDoctorPassword({
+          doctorUid: syncResult.primaryUserDocId,
+          email: targetEmail,
+          oldEmail: editingDoctorProfile.email,
+          newPassword: newPwd
+        });
+        passwordUpdated = true;
+      } else if (targetEmail && editingDoctorProfile.email && targetEmail.toLowerCase() !== editingDoctorProfile.email.trim().toLowerCase()) {
+        await migrateDoctorLoginOverrideEmail(editingDoctorProfile.email, targetEmail);
+      }
+
       await logActivity(
         currentUser,
-        'Modification profil médecin',
+        passwordUpdated ? 'Modification profil & mot de passe médecin' : 'Modification profil médecin',
         'user',
-        `Mis à jour et synchronisé les infos du Dr. ${editDocName.trim()} (${syncResult.updatedUsersCount} compte, ${syncResult.updatedOrdersCount} commande(s))`,
+        `Mis à jour et synchronisé les infos du Dr. ${editDocName.trim()}${passwordUpdated ? ' (+ mot de passe changé)' : ''} (${syncResult.updatedUsersCount} compte, ${syncResult.updatedOrdersCount} commande(s))`,
         editingDoctorProfile.uid
       );
 
       setEditingDoctorProfile(null);
+      setEditDocNewPassword('');
       alert(
-        lang === 'fr'
-          ? `Profil mis à jour et synchronisé partout (${syncResult.updatedOrdersCount} commande(s) actualisée(s)) !`
-          : `تم تحديث بيانات الطبيب ومزامنتها في كل الصفحات بنجاح (${syncResult.updatedOrdersCount} طلبية محدثة)!`,
+        passwordUpdated
+          ? (lang === 'fr'
+              ? `Profil et mot de passe mis à jour ! Le Dr. ${editDocName.trim()} peut désormais se connecter avec ${targetEmail} et le nouveau mot de passe.`
+              : `تم تحديث البيانات وكلمة المرور بنجاح! يمكن للطبيب ${editDocName.trim()} تسجيل الدخول فوراً باستخدام (${targetEmail}) وكلمة المرور الجديدة.`)
+          : (lang === 'fr'
+              ? `Profil mis à jour et synchronisé partout (${syncResult.updatedOrdersCount} commande(s) actualisée(s)) !`
+              : `تم تحديث بيانات الطبيب ومزامنتها في كل الصفحات بنجاح (${syncResult.updatedOrdersCount} طلبية محدثة)!`),
         'success'
       );
     } catch (err) {
@@ -3899,15 +3983,15 @@ export default function AdminDashboard({
 
       {/* Direct Doctor Profile Edit Modal (Syncs Everywhere) */}
       {editingDoctorProfile && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl w-full max-w-md shadow-2xl border border-slate-100 overflow-hidden" dir={lang === 'ar' ? 'rtl' : 'ltr'}>
-            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 bg-slate-50">
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-3xl w-full max-w-md shadow-2xl border border-slate-100 overflow-hidden max-h-[92vh] flex flex-col my-auto" dir={lang === 'ar' ? 'rtl' : 'ltr'}>
+            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 bg-slate-50 shrink-0">
               <h3 className="font-extrabold text-slate-800 text-sm md:text-base flex items-center gap-2">
                 <Pencil size={17} className="text-brand-cyan" />
                 <span>
                   {lang === 'fr'
                     ? 'Modifier & Synchroniser le Profil Médecin'
-                    : 'تعديل بيانات الطبيب (مزامنة شاملة)'}
+                    : 'تعديل بيانات وكلمة مرور الطبيب'}
                 </span>
               </h3>
               <button
@@ -3919,7 +4003,7 @@ export default function AdminDashboard({
               </button>
             </div>
 
-            <form onSubmit={handleSaveDirectDoctorEdit} className="p-6 space-y-3.5">
+            <form onSubmit={handleSaveDirectDoctorEdit} className="p-6 space-y-3.5 overflow-y-auto flex-1">
               <p className="text-[11px] bg-sky-50 border border-sky-200 text-sky-800 rounded-xl p-2.5 font-semibold">
                 {lang === 'fr'
                   ? 'Les modifications seront automatiquement appliquées sur toutes les pages : Situation client, Commandes, Factures, Retours et Messages.'
@@ -3977,6 +4061,84 @@ export default function AdminDashboard({
                   onChange={(e) => setEditDocLocation(e.target.value)}
                   className="w-full bg-slate-50 border border-slate-200 rounded-xl py-2.5 px-3.5 text-sm font-bold text-slate-900 focus:outline-hidden focus:border-brand-cyan"
                 />
+              </div>
+
+              {/* Change Doctor Password Section */}
+              <div className="p-3.5 bg-amber-50/70 border border-amber-200/80 rounded-2xl space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-black text-amber-950 flex items-center gap-1.5">
+                    <Key size={14} className="text-amber-600" />
+                    <span>
+                      {lang === 'fr'
+                        ? 'Nouveau mot de passe (optionnel)'
+                        : 'تغيير كلمة مرور الحساب (اختياري)'}
+                    </span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleGenerateDoctorPassword}
+                    className="text-[11px] font-black text-amber-800 bg-amber-100 hover:bg-amber-200 px-2.5 py-1 rounded-lg transition-colors cursor-pointer"
+                  >
+                    {lang === 'fr' ? 'Générer' : 'توليد تلقائي'}
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <div className="relative flex-1">
+                    <input
+                      type={showEditDocPassword ? 'text' : 'password'}
+                      value={editDocNewPassword}
+                      onChange={(e) => setEditDocNewPassword(e.target.value)}
+                      placeholder={
+                        lang === 'fr'
+                          ? 'Laisser vide pour ne pas changer (min. 6 car.)'
+                          : 'اتركه فارغاً للإبقاء على الحالية (6 أحرف فأكثر)'
+                      }
+                      dir="ltr"
+                      autoComplete="new-password"
+                      className="w-full bg-white border border-amber-200 rounded-xl py-2.5 px-3.5 text-sm font-mono font-bold text-slate-900 focus:outline-hidden focus:border-amber-500"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowEditDocPassword((v) => !v)}
+                    className="p-2.5 bg-white border border-amber-200 hover:bg-amber-100 text-slate-600 rounded-xl transition-colors cursor-pointer"
+                    title={lang === 'fr' ? 'Afficher / Masquer' : 'إظهار / إخفاء'}
+                  >
+                    {showEditDocPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+                  </button>
+                  {editDocNewPassword && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(editDocNewPassword);
+                        alert(lang === 'fr' ? 'Mot de passe copié !' : 'تم نسخ كلمة المرور!', 'success');
+                      }}
+                      className="p-2.5 bg-white border border-amber-200 hover:bg-amber-100 text-amber-700 rounded-xl transition-colors cursor-pointer"
+                      title={lang === 'fr' ? 'Copier' : 'نسخ كلمة المرور'}
+                    >
+                      <Copy size={15} />
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <p className="text-[10px] text-amber-800 font-medium leading-snug">
+                    {lang === 'fr'
+                      ? 'La nouvelle clé remplace immédiatement l’ancien mot de passe et conserve toutes les commandes du médecin.'
+                      : 'تحل كلمة المرور الجديدة محل القديمة فوراً مع الحفاظ على جميع طلبيات ومعاملات الطبيب.'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleSendResetEmailToDoctor}
+                    disabled={sendingResetEmail || !(editDocEmail || editingDoctorProfile?.email)}
+                    className="shrink-0 inline-flex items-center gap-1 text-[10px] font-black text-sky-700 bg-white hover:bg-sky-50 border border-sky-200 px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                    title={lang === 'fr' ? 'Envoyer un lien de réinitialisation par email' : 'إرسال رابط إعادة التعيين عبر البريد'}
+                  >
+                    <Mail size={12} />
+                    <span>{sendingResetEmail ? '...' : (lang === 'fr' ? 'Lien email' : 'رابط بالبريد')}</span>
+                  </button>
+                </div>
               </div>
 
               <div className="flex gap-2.5 pt-3 border-t border-slate-100">

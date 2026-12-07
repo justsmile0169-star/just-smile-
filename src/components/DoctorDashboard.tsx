@@ -6,6 +6,7 @@ import { collection, addDoc, serverTimestamp, updateDoc, doc, query, where, onSn
 import { updatePassword } from 'firebase/auth';
 import { db, auth } from '../firebase';
 import { hashPassword } from '../utils/crypto';
+import { syncDoctorSelfPasswordUpdate } from '../utils/doctorAuthManager';
 import { useAppDialog } from '../context/AppDialogContext';
 import { getWilayas, getCommunesByWilaya, WilayaOption, CommuneOption, isFreeDelivery } from '../utils/algeriaData';
 import { exportFinancialStatement } from '../utils/exportFinancialStatement';
@@ -183,7 +184,8 @@ export default function DoctorDashboard({
     setSavingPassword(true);
     try {
       const hashed = await hashPassword(newPassword.trim());
-      if (auth.currentUser) {
+      const syncedOverride = await syncDoctorSelfPasswordUpdate(user.email || '', newPassword.trim(), hashed);
+      if (!syncedOverride && auth.currentUser) {
         try {
           await updatePassword(auth.currentUser, newPassword.trim());
         } catch (pErr) {
@@ -192,7 +194,8 @@ export default function DoctorDashboard({
       }
 
       await updateDoc(doc(db, 'users', user.uid), {
-        password: hashed
+        password: hashed,
+        passwordUpdatedAt: new Date().toISOString()
       });
 
       setNewPassword('');

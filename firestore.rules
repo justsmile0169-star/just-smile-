@@ -6,14 +6,21 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    // Resolve effective UID: supports linked auth alias created when Admin resets a doctor's password
+    function effectiveUid() {
+      return isAuthenticated() && exists(/databases/$(database)/documents/doctor_auth_links/$(request.auth.uid))
+        ? get(/databases/$(database)/documents/doctor_auth_links/$(request.auth.uid)).data.primaryUid
+        : (isAuthenticated() ? request.auth.uid : null);
+    }
+
     // Check if user document exists
     function userExists() {
-      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+      return isAuthenticated() && exists(/databases/$(database)/documents/users/$(effectiveUid()));
     }
 
     // Get user document data safely
     function userDoc() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+      return get(/databases/$(database)/documents/users/$(effectiveUid())).data;
     }
 
     // Get user role safely
@@ -35,10 +42,25 @@ service cloud.firestore {
       return isAdmin() || (isAuthenticated() && userExists() && userRole() == 'manager');
     }
 
+    // Linked Auth Alias -> Primary Doctor UID (created when Admin changes a doctor's password)
+    match /doctor_auth_links/{aliasUid} {
+      allow get: if isStaff() || (isAuthenticated() && request.auth.uid == aliasUid);
+      allow list: if isStaff();
+      allow write: if isManagerOrAdmin();
+    }
+
+    // Doctor Password Overrides (bcrypt hashes only; single-doc get by encoded email for login, never listable publicly)
+    match /doctor_login_overrides/{emailKey} {
+      allow get: if true;
+      allow list: if isStaff();
+      allow create, delete: if isManagerOrAdmin();
+      allow update: if isManagerOrAdmin() || (isAuthenticated() && resource.data.primaryUid == effectiveUid());
+    }
+
     // User Profiles
     match /users/{userId} {
       // Allow get for own profile only or staff (strictly forbidden for unauthenticated visitors or other users)
-      allow get: if isStaff() || (isAuthenticated() && request.auth.uid == userId);
+      allow get: if isStaff() || (isAuthenticated() && effectiveUid() == userId);
       // Allow list queries for staff only (strictly forbidden for public visitors and doctors)
       allow list: if isStaff();
 
@@ -54,19 +76,19 @@ service cloud.firestore {
                        (isManagerOrAdmin() && request.resource.data.role == 'doctor');
 
       // Allow update:
-      // 1. Admin can update any profile (including role, credit status, grace days, etc.)
+      // 1. Admin can update any profile (including role, credit status, grace days, password, etc.)
       // 2. Manager can update doctor profiles
       // 3. Doctor completing profile initial setup after first Google Sign-in
-      // 4. Authenticated Doctor/Staff updating their own password or last login ONLY (cannot touch role, name, phone, clinic, location, credit permissions!)
+      // 4. Authenticated Doctor/Staff updating their own password or last login ONLY
       allow update: if isAdmin() ||
                       (isManagerOrAdmin() && resource.data.role == 'doctor') ||
-                      (isAuthenticated() && request.auth.uid == userId && resource.data.role == 'doctor' &&
+                      (isAuthenticated() && effectiveUid() == userId && resource.data.role == 'doctor' &&
                        resource.data.isProfileComplete == false &&
                        request.resource.data.role == 'doctor' &&
                        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'phone', 'clinicName', 'location', 'wilayaCode', 'wilayaName', 'communeName', 'communeNameAscii', 'isProfileComplete', 'lastLoginAt'])) ||
-                      (isAuthenticated() && request.auth.uid == userId &&
+                      (isAuthenticated() && effectiveUid() == userId &&
                        request.resource.data.role == resource.data.role &&
-                       request.resource.data.diff(resource.data).affectedKeys().hasOnly(['password', 'lastLoginAt']));
+                       request.resource.data.diff(resource.data).affectedKeys().hasOnly(['password', 'passwordUpdatedAt', 'lastLoginAt']));
 
       // Allow delete for admins only
       allow delete: if isAdmin();
@@ -86,11 +108,11 @@ service cloud.firestore {
     // Orders
     match /orders/{orderId} {
       allow get: if true;
-      allow list: if isStaff() || (isAuthenticated() && resource.data.userId == request.auth.uid);
+      allow list: if isStaff() || (isAuthenticated() && resource.data.userId == effectiveUid());
       allow create: if true;
       // Staff can update orders. Doctors can only cancel their own pending order (cannot modify financial totals)
       allow update: if isAdmin() || userRole() == 'accountant' || userRole() == 'cashier' || userRole() == 'manager' || userRole() == 'commercial' || (
-        isAuthenticated() && resource.data.userId == request.auth.uid &&
+        isAuthenticated() && resource.data.userId == effectiveUid() &&
         resource.data.status == 'pending' &&
         request.resource.data.status == 'cancelled' &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'cancelledAt', 'cancelledBy', 'cancelledByName'])
@@ -100,29 +122,29 @@ service cloud.firestore {
     
     // Payments
     match /payments/{paymentId} {
-      allow read: if isStaff() || (isAuthenticated() && resource.data.userId == request.auth.uid);
+      allow read: if isStaff() || (isAuthenticated() && resource.data.userId == effectiveUid());
       allow write: if isStaff();
     }
     
     // Notifications
     match /notifications/{notificationId} {
-      allow read: if isStaff() || (isAuthenticated() && resource.data.userId == request.auth.uid);
+      allow read: if isStaff() || (isAuthenticated() && resource.data.userId == effectiveUid());
       allow create: if isStaff() || isAuthenticated();
-      allow update: if isStaff() || (isAuthenticated() && resource.data.userId == request.auth.uid && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead']));
-      allow delete: if isAdmin() || (isAuthenticated() && resource.data.userId == request.auth.uid);
+      allow update: if isStaff() || (isAuthenticated() && resource.data.userId == effectiveUid() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead']));
+      allow delete: if isAdmin() || (isAuthenticated() && resource.data.userId == effectiveUid());
     }
     
     // Favorites
     match /favorites/{favoriteId} {
-      allow read: if isAuthenticated() && (isStaff() || resource.data.userId == request.auth.uid);
-      allow create: if isAuthenticated() && request.resource.data.userId == request.auth.uid;
-      allow update: if isAuthenticated() && resource.data.userId == request.auth.uid;
-      allow delete: if isStaff() || (isAuthenticated() && resource.data.userId == request.auth.uid);
+      allow read: if isAuthenticated() && (isStaff() || resource.data.userId == effectiveUid());
+      allow create: if isAuthenticated() && request.resource.data.userId == effectiveUid();
+      allow update: if isAuthenticated() && resource.data.userId == effectiveUid();
+      allow delete: if isStaff() || (isAuthenticated() && resource.data.userId == effectiveUid());
     }
     
     // Product Returns
     match /returns/{returnId} {
-      allow read: if isStaff() || (isAuthenticated() && resource.data.userId == request.auth.uid);
+      allow read: if isStaff() || (isAuthenticated() && resource.data.userId == effectiveUid());
       allow write: if isStaff();
     }
     
@@ -185,10 +207,10 @@ service cloud.firestore {
 
     // Profile Update Requests (from doctors to admin)
     match /profile_update_requests/{requestId} {
-      allow read: if isStaff() || (isAuthenticated() && resource.data.doctorId == request.auth.uid);
-      allow create: if isAuthenticated() && request.resource.data.doctorId == request.auth.uid && request.resource.data.status == 'pending';
+      allow read: if isStaff() || (isAuthenticated() && resource.data.doctorId == effectiveUid());
+      allow create: if isAuthenticated() && request.resource.data.doctorId == effectiveUid() && request.resource.data.status == 'pending';
       allow update: if isStaff();
-      allow delete: if isStaff() || (isAuthenticated() && resource.data.doctorId == request.auth.uid && resource.data.status == 'pending');
+      allow delete: if isStaff() || (isAuthenticated() && resource.data.doctorId == effectiveUid() && resource.data.status == 'pending');
     }
 
     // Visitor Sessions & Engagement Analytics
