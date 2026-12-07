@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useMemo, useRef, lazy, Suspense } from 'react';
 import { collection, updateDoc, doc, addDoc, setDoc, getDoc, getDocs, query, where, writeBatch, deleteDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 import { Order, Product, ProductVariant, ProductAttribute, OrderStatus, UserProfile, ShopInfo, Payment, ProductReturn, Promotion, Expense, ActivityLog, AdminMessage, Supplier, PurchaseInvoice, SupplierPayment, ProfileUpdateRequest } from '../types';
@@ -235,6 +235,96 @@ export default function AdminDashboard({
     return (profileUpdateRequestsList || []).filter((r) => r.status === 'pending').length;
   }, [profileUpdateRequestsList]);
 
+  // Automatically reconcile any previously-approved profile update requests whose
+  // doctor records in `users` are still out of sync (e.g. duplicate/old UID, case-different email, or old name)
+  const autoReconciledReqIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (
+      (currentUser.role !== 'admin' && currentUser.role !== 'manager') ||
+      !profileUpdateRequestsList?.length ||
+      !usersList?.length
+    ) {
+      return;
+    }
+
+    const approvedRequests = [...profileUpdateRequestsList]
+      .filter((r) => r.status === 'approved' && r.requestedChanges?.name)
+      .sort((a, b) => (a.reviewedAt || a.createdAt || '').localeCompare(b.reviewedAt || b.createdAt || ''));
+
+    const latestByDoctor = new Map<string, ProfileUpdateRequest>();
+    approvedRequests.forEach((r) => {
+      if (r.doctorId) latestByDoctor.set(r.doctorId, r);
+    });
+
+    const norm = (s?: string) => (s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const normPhone = (s?: string) => {
+      const d = (s || '').replace(/\D/g, '');
+      return d.length >= 9 ? d.slice(-9) : d;
+    };
+
+    const runAutoReconcile = async () => {
+      for (const req of latestByDoctor.values()) {
+        if (autoReconciledReqIdsRef.current.has(req.id)) continue;
+
+        const targetName = norm(req.requestedChanges.name);
+        const targetEmail = norm(req.requestedChanges.email || req.currentData?.email || req.doctorEmail);
+        const targetPhone = normPhone(req.requestedChanges.phone);
+        const oldName = norm(req.currentData?.name);
+        const oldEmail = norm(req.currentData?.email || req.doctorEmail);
+        const oldPhone = normPhone(req.currentData?.phone || req.doctorPhone);
+
+        const relatedDocs = usersList.filter((u) => {
+          if (u.isDeleted || u.role !== 'doctor' || u.clinicName === 'Staff') return false;
+          if (u.uid === req.doctorId) return true;
+          const uEmail = norm(u.email);
+          const uPhone = normPhone(u.phone);
+          const uName = norm(u.name);
+          if (uEmail && (uEmail === oldEmail || uEmail === targetEmail)) return true;
+          if (uPhone.length >= 8 && (uPhone === oldPhone || uPhone === targetPhone)) return true;
+          if (oldName.length >= 3 && uName === oldName) return true;
+          return false;
+        });
+
+        const needsSync = relatedDocs.some((u) => {
+          if (norm(u.name) !== targetName) return true;
+          if (targetEmail && norm(u.email) !== targetEmail) return true;
+          if (targetPhone.length >= 8 && normPhone(u.phone) !== targetPhone) return true;
+          if (req.requestedChanges.clinicName && norm(u.clinicName) !== norm(req.requestedChanges.clinicName)) return true;
+          return false;
+        });
+
+        autoReconciledReqIdsRef.current.add(req.id);
+
+        if (needsSync) {
+          try {
+            await syncDoctorProfileEverywhere({
+              primaryDoctorId: req.doctorId,
+              oldName: req.currentData?.name,
+              oldEmail: req.currentData?.email || req.doctorEmail,
+              oldPhone: req.currentData?.phone || req.doctorPhone,
+              fallbackCreatedAt: req.createdAt,
+              updates: {
+                name: req.requestedChanges.name,
+                email: (req.requestedChanges.email || req.currentData?.email || req.doctorEmail || '').trim() || undefined,
+                phone: req.requestedChanges.phone,
+                clinicName: req.requestedChanges.clinicName,
+                location: req.requestedChanges.location,
+                wilayaCode: req.requestedChanges.wilayaCode,
+                wilayaName: req.requestedChanges.wilayaName,
+                communeName: req.requestedChanges.communeName,
+                communeNameAscii: req.requestedChanges.communeNameAscii
+              }
+            });
+          } catch (err) {
+            console.warn('Auto-reconcile approved profile request notice:', err);
+          }
+        }
+      }
+    };
+
+    runAutoReconcile();
+  }, [currentUser.role, profileUpdateRequestsList, usersList]);
+
   const handleApproveProfileRequest = async (req: ProfileUpdateRequest) => {
     const confirmed = await confirm(
       lang === 'fr'
@@ -250,6 +340,7 @@ export default function AdminDashboard({
       // 1. Update doctor profile in `users` AND cascade across `orders`, `returns`, `admin_messages`, `profile_update_requests`
       const syncResult = await syncDoctorProfileEverywhere({
         primaryDoctorId: req.doctorId,
+        oldName: req.currentData?.name || req.doctorName,
         oldEmail: req.currentData?.email || req.doctorEmail,
         oldPhone: req.currentData?.phone || req.doctorPhone,
         fallbackCreatedAt: req.createdAt,
@@ -328,6 +419,7 @@ export default function AdminDashboard({
       const resolvedEmail = (req.requestedChanges.email || req.currentData?.email || req.doctorEmail || '').trim();
       const syncResult = await syncDoctorProfileEverywhere({
         primaryDoctorId: req.doctorId,
+        oldName: req.currentData?.name || req.doctorName,
         oldEmail: req.currentData?.email || req.doctorEmail,
         oldPhone: req.currentData?.phone || req.doctorPhone,
         fallbackCreatedAt: req.createdAt,
@@ -446,6 +538,7 @@ export default function AdminDashboard({
     try {
       const syncResult = await syncDoctorProfileEverywhere({
         primaryDoctorId: editingDoctorProfile.uid,
+        oldName: editingDoctorProfile.name,
         oldEmail: editingDoctorProfile.email,
         oldPhone: editingDoctorProfile.phone,
         fallbackCreatedAt: editingDoctorProfile.createdAt,
@@ -3719,6 +3812,7 @@ export default function AdminDashboard({
               paymentsList={paymentsList}
               returnsList={returnsList}
               onPrintInvoice={onPrintInvoice}
+              onEditDoctor={currentUser.role !== 'commercial' ? handleOpenEditDoctorModal : undefined}
               currentUser={currentUser}
               shopInfo={shopInfo}
             />

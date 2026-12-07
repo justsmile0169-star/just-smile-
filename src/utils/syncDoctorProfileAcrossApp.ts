@@ -1,7 +1,6 @@
 import {
   collection,
   doc,
-  getDoc,
   getDocs,
   query,
   setDoc,
@@ -27,6 +26,7 @@ export interface DoctorProfileUpdatePayload {
 
 export interface SyncDoctorProfileParams {
   primaryDoctorId: string;
+  oldName?: string;
   oldEmail?: string;
   oldPhone?: string;
   updates: DoctorProfileUpdatePayload;
@@ -41,6 +41,16 @@ export interface SyncDoctorProfileResult {
   updatedReturnsCount: number;
   updatedMessagesCount: number;
   updatedRequestsCount: number;
+}
+
+function normalizeText(value?: string | null): string {
+  return (value || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function normalizePhone(value?: string | null): string {
+  const digits = (value || '').replace(/\D/g, '');
+  // Compare last 9 digits so +213550123456, 00213550123456, and 0550123456 all match identically
+  return digits.length >= 9 ? digits.slice(-9) : digits;
 }
 
 /**
@@ -67,14 +77,16 @@ async function commitBatchedUpdates(
 }
 
 /**
- * Updates a doctor's profile in `users` (including any duplicate/migrated records)
- * and cascades the updated name, email, phone, clinic, and location to all related
- * collections: `orders`, `returns`, `admin_messages`, and `profile_update_requests`.
+ * Updates a doctor's profile across ALL matching doctor records in `users`
+ * (matching by doc ID, `uid` field, case-insensitive email, normalized phone digits,
+ * or normalized old name) and cascades the updated name, email, phone, clinic, and
+ * location to all related collections: `orders`, `returns`, `admin_messages`,
+ * and `profile_update_requests`.
  */
 export async function syncDoctorProfileEverywhere(
   params: SyncDoctorProfileParams
 ): Promise<SyncDoctorProfileResult> {
-  const { primaryDoctorId, oldEmail, oldPhone, updates, fallbackCreatedAt } = params;
+  const { primaryDoctorId, oldName, oldEmail, oldPhone, updates, fallbackCreatedAt } = params;
 
   const cleanEmail = updates.email?.trim() || undefined;
   const profileUpdates = cleanFirestoreData({
@@ -89,67 +101,50 @@ export async function syncDoctorProfileEverywhere(
     communeNameAscii: updates.communeNameAscii
   });
 
+  const targetEmails = new Set<string>();
+  if (normalizeText(oldEmail)) targetEmails.add(normalizeText(oldEmail));
+  if (normalizeText(cleanEmail)) targetEmails.add(normalizeText(cleanEmail));
+
+  const targetPhones = new Set<string>();
+  if (normalizePhone(oldPhone).length >= 8) targetPhones.add(normalizePhone(oldPhone));
+  if (normalizePhone(updates.phone).length >= 8) targetPhones.add(normalizePhone(updates.phone));
+
+  const targetOldName = normalizeText(oldName);
+
   const usersCol = collection(db, 'users');
   const matchedUserDocs = new Map<string, { ref: DocumentReference; uid?: string }>();
 
-  // 1. Direct lookup by document ID
-  if (primaryDoctorId) {
-    const directRef = doc(db, 'users', primaryDoctorId);
-    const directSnap = await getDoc(directRef);
-    if (directSnap.exists()) {
-      const data = directSnap.data();
-      matchedUserDocs.set(directSnap.id, { ref: directRef, uid: data?.uid });
+  // Scan all documents in `users` once so case differences, phone formatting,
+  // or migrated/duplicate UIDs are NEVER missed.
+  const allUsersSnap = await getDocs(usersCol);
+  allUsersSnap.forEach((d) => {
+    const data = d.data() || {};
+    const isDirectIdMatch = Boolean(
+      primaryDoctorId && (d.id === primaryDoctorId || data.uid === primaryDoctorId)
+    );
+
+    if (isDirectIdMatch) {
+      matchedUserDocs.set(d.id, { ref: d.ref, uid: data.uid });
+      return;
     }
 
-    // 2. Query by `uid` field
-    const byUidSnap = await getDocs(query(usersCol, where('uid', '==', primaryDoctorId)));
-    byUidSnap.forEach((d) => {
-      const data = d.data();
-      if (!data?.role || data.role === 'doctor') {
-        matchedUserDocs.set(d.id, { ref: d.ref, uid: data?.uid });
-      }
-    });
-  }
+    // For heuristic matches (email / phone / old name), strictly only match doctor profiles
+    if (data.role !== 'doctor' || data.clinicName === 'Staff') return;
 
-  // 3. Query by old email or new email (strictly doctor records only so staff docs are never touched)
-  const candidateEmails = new Set<string>();
-  if (oldEmail?.trim()) {
-    candidateEmails.add(oldEmail.trim());
-    candidateEmails.add(oldEmail.trim().toLowerCase());
-  }
-  if (cleanEmail) {
-    candidateEmails.add(cleanEmail);
-    candidateEmails.add(cleanEmail.toLowerCase());
-  }
+    const docEmail = normalizeText(data.email);
+    const docPhone = normalizePhone(data.phone);
+    const docName = normalizeText(data.name);
 
-  for (const emailVal of candidateEmails) {
-    try {
-      const byEmailSnap = await getDocs(query(usersCol, where('email', '==', emailVal)));
-      byEmailSnap.forEach((d) => {
-        const data = d.data();
-        if (data?.role === 'doctor') {
-          matchedUserDocs.set(d.id, { ref: d.ref, uid: data?.uid });
-        }
-      });
-    } catch {
-      // Ignore query failures
+    const emailMatched = Boolean(docEmail && targetEmails.has(docEmail));
+    const phoneMatched = Boolean(docPhone.length >= 8 && targetPhones.has(docPhone));
+    const oldNameMatched = Boolean(
+      targetOldName.length >= 3 && docName && docName === targetOldName
+    );
+
+    if (emailMatched || phoneMatched || oldNameMatched) {
+      matchedUserDocs.set(d.id, { ref: d.ref, uid: data.uid });
     }
-  }
-
-  // 4. Query by old phone if still no doc found
-  if (matchedUserDocs.size === 0 && oldPhone?.trim()) {
-    try {
-      const byPhoneSnap = await getDocs(query(usersCol, where('phone', '==', oldPhone.trim())));
-      byPhoneSnap.forEach((d) => {
-        const data = d.data();
-        if (data?.role === 'doctor') {
-          matchedUserDocs.set(d.id, { ref: d.ref, uid: data?.uid });
-        }
-      });
-    } catch {
-      // Ignore query failures
-    }
-  }
+  });
 
   let updatedUsersCount = 0;
   let primaryUserDocId = primaryDoctorId;
@@ -268,11 +263,10 @@ export async function syncDoctorProfileEverywhere(
 
     updatedMessagesCount = await commitBatchedUpdates(msgOps);
   } catch (err) {
-    // Non-admin managers do not have admin_messages permission; safe to ignore
     console.warn('Could not cascade doctor profile update to admin_messages:', err);
   }
 
-  // 8. Cascade header fields on `profile_update_requests` so request history shows current contact details
+  // 8. Cascade header fields on `profile_update_requests`
   let updatedRequestsCount = 0;
   try {
     const seenReqIds = new Set<string>();
@@ -308,4 +302,3 @@ export async function syncDoctorProfileEverywhere(
     updatedRequestsCount
   };
 }
-
