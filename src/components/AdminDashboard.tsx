@@ -837,7 +837,33 @@ export default function AdminDashboard({
   const [editingPaymentMethod, setEditingPaymentMethod] = useState<'cash' | 'credit'>('credit');
   const [editingDeliveryCost, setEditingDeliveryCost] = useState<number>(0);
   const [editingOrderPaidAmount, setEditingOrderPaidAmount] = useState<number>(0);
+  const [editingOrderDoctorId, setEditingOrderDoctorId] = useState<string>('');
+  const [editingOrderDoctorName, setEditingOrderDoctorName] = useState<string>('');
+  const [editingOrderDoctorClinic, setEditingOrderDoctorClinic] = useState<string>('');
+  const [editingOrderDoctorPhone, setEditingOrderDoctorPhone] = useState<string>('');
+  const [editingOrderWilayaCode, setEditingOrderWilayaCode] = useState<string>('');
+  const [editingOrderWilayaName, setEditingOrderWilayaName] = useState<string>('');
+  const [editingOrderCommuneName, setEditingOrderCommuneName] = useState<string>('');
+  const [editingOrderCommercialName, setEditingOrderCommercialName] = useState<string>('');
+  const [editOrderDoctorSearch, setEditOrderDoctorSearch] = useState<string>('');
+  const [showEditOrderDoctorDropdown, setShowEditOrderDoctorDropdown] = useState<boolean>(false);
   const [yalidineSubmitting, setYalidineSubmitting] = useState(false);
+
+  const matchedEditOrderDoctors = useMemo(() => {
+    const activeDoctors = (usersList || []).filter(
+      (u) => !u.isDeleted && u.role === 'doctor' && u.clinicName !== 'Staff'
+    );
+    const q = editOrderDoctorSearch.trim().toLowerCase();
+    if (!q) return activeDoctors;
+    return activeDoctors.filter(
+      (d) =>
+        (d.name && d.name.toLowerCase().includes(q)) ||
+        (d.clinicName && d.clinicName.toLowerCase().includes(q)) ||
+        (d.phone && d.phone.toLowerCase().includes(q)) ||
+        (d.email && d.email.toLowerCase().includes(q)) ||
+        (d.wilayaName && d.wilayaName.toLowerCase().includes(q))
+    );
+  }, [editOrderDoctorSearch, usersList]);
 
   // --- Edit Order Payment from Debts Monitor State ---
   const [selectedOrderForEditPayment, setSelectedOrderForEditPayment] = useState<Order | null>(null);
@@ -1313,14 +1339,38 @@ export default function AdminDashboard({
   };
 
   const handleStartEditOrder = (order: Order) => {
+    const liveDoc = doctorsByIdMap.get(order.userId);
     setEditingOrder(order);
     setEditingOrderItems(order.items.map((item) => ({ ...item })));
     setEditingPaymentMethod(order.paymentMethod || 'credit');
     setEditingDeliveryCost(order.deliveryCost || 0);
     setEditingOrderPaidAmount(order.paidAmount || 0);
+    setEditingOrderDoctorId(order.userId || '');
+    setEditingOrderDoctorName(liveDoc?.name || order.doctorName || '');
+    setEditingOrderDoctorClinic(liveDoc?.clinicName || order.doctorClinic || '');
+    setEditingOrderDoctorPhone(liveDoc?.phone || order.doctorPhone || '');
+    setEditingOrderWilayaCode(liveDoc?.wilayaCode || order.doctorWilayaCode || '');
+    setEditingOrderWilayaName(liveDoc?.wilayaName || order.doctorWilayaName || '');
+    setEditingOrderCommuneName(liveDoc?.communeName || order.doctorCommuneName || '');
+    setEditingOrderCommercialName(order.commercialName || liveDoc?.commercialName || '');
+    setEditOrderDoctorSearch('');
+    setShowEditOrderDoctorDropdown(false);
     setOrderProductSearch('');
     setShowOrderProductDropdown(false);
     setOrderSelectedProduct(null);
+  };
+
+  const handleSelectDoctorForEditOrder = (doctor: UserProfile) => {
+    setEditingOrderDoctorId(doctor.uid);
+    setEditingOrderDoctorName(doctor.name || '');
+    setEditingOrderDoctorClinic(doctor.clinicName || '');
+    setEditingOrderDoctorPhone(doctor.phone || '');
+    setEditingOrderWilayaCode(doctor.wilayaCode || '');
+    setEditingOrderWilayaName(doctor.wilayaName || '');
+    setEditingOrderCommuneName(doctor.communeName || '');
+    setEditingOrderCommercialName(doctor.commercialName || '');
+    setEditOrderDoctorSearch('');
+    setShowEditOrderDoctorDropdown(false);
   };
 
   const handleItemPriceChange = (index: number, newPrice: number) => {
@@ -1361,6 +1411,10 @@ export default function AdminDashboard({
       alert(lang === 'fr' ? 'La commande doit contenir au moins un produit.' : 'يجب أن يحتوي الطلب على منتج واحد على الأقل.', 'error');
       return;
     }
+    if (!editingOrderDoctorName.trim()) {
+      alert(lang === 'fr' ? 'Veuillez choisir ou saisir le nom du médecin.' : 'يرجى اختيار الطبيب أو كتابة الاسم.', 'error');
+      return;
+    }
 
     setLoading(true);
     try {
@@ -1368,8 +1422,19 @@ export default function AdminDashboard({
       const orderRef = doc(db, 'orders', editingOrder.id);
 
       const newPaymentStatus = netTotal === 0 ? 'paid' : paid >= netTotal ? 'paid' : paid > 0 ? 'partial' : 'unpaid';
+      const targetDoctorId = editingOrderDoctorId || editingOrder.userId;
+      const doctorAccountChanged = Boolean(targetDoctorId && targetDoctorId !== editingOrder.userId);
+      const oldDoctorName = doctorsByIdMap.get(editingOrder.userId)?.name || editingOrder.doctorName;
 
-      const updatePayload: Partial<Order> = {
+      const updatePayload: Partial<Order> = cleanFirestoreData({
+        userId: targetDoctorId,
+        doctorName: editingOrderDoctorName.trim(),
+        doctorClinic: editingOrderDoctorClinic.trim() || 'عيادة خاصة',
+        doctorPhone: editingOrderDoctorPhone.trim(),
+        doctorWilayaCode: editingOrderWilayaCode || undefined,
+        doctorWilayaName: editingOrderWilayaName || undefined,
+        doctorCommuneName: editingOrderCommuneName || undefined,
+        ...(editingOrderCommercialName ? { commercialName: editingOrderCommercialName } : {}),
         items: editingOrderItems,
         paymentMethod: editingPaymentMethod,
         totalBeforeDiscount: totalBefore,
@@ -1378,19 +1443,69 @@ export default function AdminDashboard({
         paidAmount: paid,
         remainingBalance: remaining,
         paymentStatus: newPaymentStatus,
-      };
+      });
 
       await updateDoc(orderRef, updatePayload);
 
+      // If the order was reassigned to a different doctor, move any order-linked payments & returns
+      // so both doctors' Client Situation balances stay 100% accurate!
+      let movedPaymentsCount = 0;
+      let movedReturnsCount = 0;
+      if (doctorAccountChanged) {
+        try {
+          const linkedPaymentsSnap = await getDocs(
+            query(collection(db, 'payments'), where('orderId', '==', editingOrder.id))
+          );
+          if (!linkedPaymentsSnap.empty) {
+            const batch = writeBatch(db);
+            linkedPaymentsSnap.forEach((pDoc) => {
+              batch.update(pDoc.ref, { userId: targetDoctorId });
+            });
+            await batch.commit();
+            movedPaymentsCount = linkedPaymentsSnap.size;
+          }
+        } catch (payErr) {
+          console.warn('Could not migrate order-linked payments to new doctor:', payErr);
+        }
+
+        try {
+          const linkedReturnsSnap = await getDocs(
+            query(collection(db, 'returns'), where('orderId', '==', editingOrder.id))
+          );
+          if (!linkedReturnsSnap.empty) {
+            const batch = writeBatch(db);
+            linkedReturnsSnap.forEach((rDoc) => {
+              batch.update(rDoc.ref, {
+                userId: targetDoctorId,
+                doctorName: editingOrderDoctorName.trim()
+              });
+            });
+            await batch.commit();
+            movedReturnsCount = linkedReturnsSnap.size;
+          }
+        } catch (retErr) {
+          console.warn('Could not migrate order-linked returns to new doctor:', retErr);
+        }
+      }
+
       await logActivity(
         currentUser,
-        'order_edit',
+        doctorAccountChanged ? 'order_reassign_client' : 'order_edit',
         'order',
-        `Edited order #${editingOrder.id.slice(-6).toUpperCase()}: paymentMethod=${editingPaymentMethod}, total=${netTotal} DA, paid=${paid} DA`,
+        doctorAccountChanged
+          ? `Commande #${editingOrder.id.slice(-6).toUpperCase()} transférée du Dr. ${oldDoctorName} vers le Dr. ${editingOrderDoctorName.trim()} (${movedPaymentsCount} paiement(s), ${movedReturnsCount} retour(s) transférés) • total=${netTotal} DA`
+          : `Edited order #${editingOrder.id.slice(-6).toUpperCase()}: paymentMethod=${editingPaymentMethod}, total=${netTotal} DA, paid=${paid} DA`,
         editingOrder.id
       );
 
-      alert(lang === 'fr' ? 'Commande modifiée avec succès !' : 'تم تعديل الطلب بنجاح!', 'success');
+      alert(
+        doctorAccountChanged
+          ? (lang === 'fr'
+              ? `Commande modifiée et transférée au Dr. ${editingOrderDoctorName.trim()} avec succès !`
+              : `تم تعديل الطلب ونقله إلى حساب الطبيب ${editingOrderDoctorName.trim()} بنجاح!`)
+          : (lang === 'fr' ? 'Commande modifiée avec succès !' : 'تم تعديل الطلب بنجاح!'),
+        'success'
+      );
 
       setEditingOrder(null);
       setSelectedOrderForDetail((prev) => (prev && prev.id === editingOrder.id ? { ...prev, ...updatePayload } : prev));
@@ -1401,6 +1516,160 @@ export default function AdminDashboard({
     } finally {
       setLoading(false);
     }
+  };
+
+  // Reusable Change-Customer / Doctor Switcher block inside Edit Order modals
+  const renderEditOrderDoctorSection = () => {
+    if (!editingOrder) return null;
+    const originalDocName = doctorsByIdMap.get(editingOrder.userId)?.name || editingOrder.doctorName;
+    const isReassigned =
+      Boolean(editingOrderDoctorId && editingOrderDoctorId !== editingOrder.userId) ||
+      editingOrderDoctorName.trim() !== originalDocName;
+
+    return (
+      <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <label className="text-xs font-black text-slate-800 flex items-center gap-1.5">
+            <User size={15} className="text-brand-cyan" />
+            <span>
+              {lang === 'fr'
+                ? 'Client / Médecin de la commande (modifiable)'
+                : 'الزبون / الطبيب صاحب الطلبية (يمكنك تغييره)'}
+            </span>
+          </label>
+          <span className="bg-slate-200 text-slate-700 font-mono font-extrabold text-[10px] px-2.5 py-0.5 rounded-lg">
+            #{editingOrder.id ? editingOrder.id.slice(-6).toUpperCase() : ''}
+          </span>
+        </div>
+
+        {/* Transfer Highlight Banner when switched to another doctor */}
+        {isReassigned && (
+          <div className="bg-amber-50 border border-amber-300 text-amber-900 rounded-xl px-3.5 py-2 text-[11px] font-bold flex items-center justify-between gap-2">
+            <span>
+              {lang === 'fr'
+                ? `🔄 Transfert de la commande : ${originalDocName} → ${editingOrderDoctorName}`
+                : `🔄 سيتم نقل الطلبية (ومدفوعاتها ومرتجعاتها المرتبطة) من: ${originalDocName} ⬅️ إلى: ${editingOrderDoctorName}`}
+            </span>
+            <button
+              type="button"
+              onClick={() => handleStartEditOrder(editingOrder)}
+              className="shrink-0 text-[10px] font-black text-amber-800 underline hover:text-amber-950 cursor-pointer"
+            >
+              {lang === 'fr' ? 'Annuler transfert' : 'تراجع'}
+            </button>
+          </div>
+        )}
+
+        {/* Searchable Doctor Switcher Dropdown */}
+        <div className="relative">
+          <div className="relative">
+            <Search size={14} className={`absolute top-2.5 text-slate-400 pointer-events-none ${isRtl ? 'right-3' : 'left-3'}`} />
+            <input
+              type="text"
+              value={editOrderDoctorSearch}
+              onFocus={() => setShowEditOrderDoctorDropdown(true)}
+              onChange={(e) => {
+                setEditOrderDoctorSearch(e.target.value);
+                setShowEditOrderDoctorDropdown(true);
+              }}
+              placeholder={
+                lang === 'fr'
+                  ? '🔍 Changer de médecin : rechercher par nom, cabinet, téléphone ou email...'
+                  : '🔍 لتغيير الزبون: ابحث عن الطبيب الآخر بالاسم، العيادة، الهاتف أو البريد...'
+              }
+              className={`w-full bg-white border border-slate-200 rounded-xl py-2.5 text-xs font-bold text-slate-800 focus:outline-hidden focus:border-brand-cyan ${isRtl ? 'pr-9 pl-8' : 'pl-9 pr-8'}`}
+            />
+            {showEditOrderDoctorDropdown && (
+              <button
+                type="button"
+                onClick={() => setShowEditOrderDoctorDropdown(false)}
+                className={`absolute top-2 text-slate-400 hover:text-slate-600 p-0.5 cursor-pointer ${isRtl ? 'left-2.5' : 'right-2.5'}`}
+              >
+                <X size={14} />
+              </button>
+            )}
+          </div>
+
+          {showEditOrderDoctorDropdown && (
+            <div className="absolute z-30 mt-1.5 w-full bg-white border border-slate-200 rounded-2xl shadow-xl max-h-56 overflow-y-auto divide-y divide-slate-100">
+              {matchedEditOrderDoctors.length === 0 ? (
+                <div className="p-4 text-center text-xs text-slate-400 font-bold">
+                  {lang === 'fr' ? 'Aucun médecin trouvé' : 'لم يتم العثور على أي طبيب مطابق'}
+                </div>
+              ) : (
+                matchedEditOrderDoctors.map((docItem) => {
+                  const isCurrent = docItem.uid === editingOrderDoctorId;
+                  return (
+                    <button
+                      key={docItem.uid}
+                      type="button"
+                      onClick={() => handleSelectDoctorForEditOrder(docItem)}
+                      className={`w-full text-left rtl:text-right px-3.5 py-2.5 flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                        isCurrent ? 'bg-sky-50 text-sky-900' : 'hover:bg-slate-50 text-slate-800'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <p className="font-extrabold text-xs truncate">
+                          {docItem.name}
+                          {isCurrent && (
+                            <span className="mx-1.5 text-[10px] font-black text-sky-700 bg-sky-100 px-1.5 py-0.5 rounded">
+                              {lang === 'fr' ? 'Sélectionné' : 'المختار حالياً'}
+                            </span>
+                          )}
+                        </p>
+                        <p className="text-[10px] text-slate-500 truncate">
+                          🏥 {docItem.clinicName || 'عيادة'} • 📞 {docItem.phone || '-'}
+                          {docItem.wilayaName ? ` • 📍 ${docItem.wilayaName}` : ''}
+                        </p>
+                      </div>
+                      <Check size={14} className={isCurrent ? 'text-sky-600 shrink-0' : 'opacity-0 shrink-0'} />
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Selected Doctor Details (Editable) */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          <div>
+            <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
+              {lang === 'fr' ? 'Nom du médecin' : 'اسم الطبيب'}
+            </label>
+            <input
+              type="text"
+              value={editingOrderDoctorName}
+              onChange={(e) => setEditingOrderDoctorName(e.target.value)}
+              className="w-full bg-white border border-slate-200 rounded-xl py-1.5 px-2.5 text-xs font-extrabold text-slate-900 focus:outline-hidden focus:border-brand-cyan"
+            />
+          </div>
+          <div>
+            <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
+              {lang === 'fr' ? 'Cabinet / Clinique' : 'العيادة'}
+            </label>
+            <input
+              type="text"
+              value={editingOrderDoctorClinic}
+              onChange={(e) => setEditingOrderDoctorClinic(e.target.value)}
+              className="w-full bg-white border border-slate-200 rounded-xl py-1.5 px-2.5 text-xs font-bold text-slate-800 focus:outline-hidden focus:border-brand-cyan"
+            />
+          </div>
+          <div>
+            <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
+              {lang === 'fr' ? 'Téléphone' : 'الهاتف'}
+            </label>
+            <input
+              type="text"
+              value={editingOrderDoctorPhone}
+              onChange={(e) => setEditingOrderDoctorPhone(e.target.value)}
+              dir="ltr"
+              className="w-full bg-white border border-slate-200 rounded-xl py-1.5 px-2.5 text-xs font-mono font-bold text-slate-800 focus:outline-hidden focus:border-brand-cyan"
+            />
+          </div>
+        </div>
+      </div>
+    );
   };
 
   const handleSaveOrderPaymentFromDebts = async (e: React.FormEvent) => {
@@ -1531,6 +1800,110 @@ export default function AdminDashboard({
     } catch (err) {
       console.error(err);
       alert('Erreur lors de la mise à jour.', 'error');
+    }
+  };
+
+  const [deletingOrderId, setDeletingOrderId] = useState<string | null>(null);
+  const [deletingAllCancelled, setDeletingAllCancelled] = useState(false);
+
+  const canDeleteCancelledOrders = currentUser.role === 'admin' || currentUser.role === 'manager';
+
+  const handleDeleteCancelledOrder = async (order: Order) => {
+    if (!canDeleteCancelledOrders || order.status !== 'cancelled') return;
+
+    const shortId = order.id ? order.id.slice(-6).toUpperCase() : 'N/A';
+    const docName = doctorsByIdMap.get(order.userId)?.name || order.doctorName;
+    const confirmed = await confirm(
+      lang === 'fr'
+        ? `Supprimer définitivement la commande annulée #${shortId} (${docName}) ? Cette action est irréversible.`
+        : `هل أنت متأكد من حذف الطلبية الملغاة #${shortId} (${docName}) نهائياً؟ لا يمكن التراجع عن هذا الإجراء.`
+    );
+    if (!confirmed) return;
+
+    setDeletingOrderId(order.id);
+    try {
+      await deleteDoc(doc(db, 'orders', order.id));
+      await logActivity(
+        currentUser,
+        'order_delete_cancelled',
+        'order',
+        `Supprimé la commande annulée #${shortId} du Dr. ${docName} (${order.totalAfterDiscount} DA)`,
+        order.id
+      ).catch(() => {});
+
+      if (selectedOrderForDetail?.id === order.id) {
+        setSelectedOrderForDetail(null);
+      }
+      alert(
+        lang === 'fr'
+          ? `Commande annulée #${shortId} supprimée définitivement !`
+          : `تم حذف الطلبية الملغاة #${shortId} نهائياً بنجاح!`,
+        'success'
+      );
+      onRefreshData();
+    } catch (err) {
+      console.error('Error deleting cancelled order:', err);
+      alert(
+        lang === 'fr'
+          ? 'Erreur lors de la suppression de la commande annulée.'
+          : 'حدث خطأ أثناء حذف الطلبية الملغاة.',
+        'error'
+      );
+    } finally {
+      setDeletingOrderId(null);
+    }
+  };
+
+  const handleDeleteAllCancelledOrders = async () => {
+    if (!canDeleteCancelledOrders) return;
+    const cancelledList = ordersList.filter((o) => o.status === 'cancelled');
+    if (cancelledList.length === 0) return;
+
+    const confirmed = await confirm(
+      lang === 'fr'
+        ? `Voulez-vous vraiment supprimer définitivement toutes les commandes annulées (${cancelledList.length}) ? Cette action est irréversible.`
+        : `هل أنت متأكد من حذف جميع الطلبيات الملغاة (${cancelledList.length} طلبية) نهائياً؟ لا يمكن التراجع عن هذا الإجراء.`
+    );
+    if (!confirmed) return;
+
+    setDeletingAllCancelled(true);
+    try {
+      const CHUNK_SIZE = 450;
+      for (let i = 0; i < cancelledList.length; i += CHUNK_SIZE) {
+        const chunk = cancelledList.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        chunk.forEach((o) => batch.delete(doc(db, 'orders', o.id)));
+        await batch.commit();
+      }
+
+      await logActivity(
+        currentUser,
+        'order_delete_all_cancelled',
+        'order',
+        `Supprimé définitivement ${cancelledList.length} commande(s) annulée(s)`
+      ).catch(() => {});
+
+      if (selectedOrderForDetail?.status === 'cancelled') {
+        setSelectedOrderForDetail(null);
+      }
+
+      alert(
+        lang === 'fr'
+          ? `${cancelledList.length} commande(s) annulée(s) supprimée(s) avec succès !`
+          : `تم حذف جميع الطلبيات الملغاة (${cancelledList.length} طلبية) بنجاح!`,
+        'success'
+      );
+      onRefreshData();
+    } catch (err) {
+      console.error('Error bulk-deleting cancelled orders:', err);
+      alert(
+        lang === 'fr'
+          ? 'Erreur lors de la suppression des commandes annulées.'
+          : 'حدث خطأ أثناء حذف الطلبيات الملغاة.',
+        'error'
+      );
+    } finally {
+      setDeletingAllCancelled(false);
     }
   };
 
@@ -2692,6 +3065,24 @@ export default function AdminDashboard({
                   </button>
                 )}
 
+                {/* Bulk Delete All Cancelled Orders Button (Admin / Manager) */}
+                {canDeleteCancelledOrders && ordersList.some((o) => o.status === 'cancelled') && (
+                  <button
+                    type="button"
+                    onClick={handleDeleteAllCancelledOrders}
+                    disabled={deletingAllCancelled}
+                    className="shrink-0 flex items-center gap-1.5 bg-rose-50 hover:bg-rose-600 text-rose-700 hover:text-white border border-rose-200 font-black text-xs px-3.5 py-2.5 rounded-xl transition-all cursor-pointer disabled:opacity-50"
+                    title={lang === 'fr' ? 'Supprimer définitivement toutes les commandes annulées' : 'حذف جميع الطلبيات الملغاة نهائياً'}
+                  >
+                    {deletingAllCancelled ? <Loader2 size={14} className="animate-spin" /> : <Trash2 size={14} />}
+                    <span>
+                      {lang === 'fr'
+                        ? `Vider annulées (${ordersList.filter((o) => o.status === 'cancelled').length})`
+                        : `حذف كل الملغاة (${ordersList.filter((o) => o.status === 'cancelled').length})`}
+                    </span>
+                  </button>
+                )}
+
                 {/* Status Filter Buttons */}
                 <div className="flex items-center gap-1.5 overflow-x-auto pb-1 md:pb-0 scrollbar-hide max-w-full min-w-0">
                   {(['all', 'pending', 'confirmed', 'preparing', 'shipped', 'delivered', 'cancelled'] as const).map((st) => {
@@ -2917,13 +3308,26 @@ export default function AdminDashboard({
                               {lang === 'fr' ? 'Facture' : 'طباعة الفاتورة'}
                             </button>
 
-                            {order.remainingBalance > 0 && (
+                            {order.remainingBalance > 0 && order.status !== 'cancelled' && (
                               <button
                                 onClick={() => setSelectedOrderForPayment(order)}
                                 className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 transition-all flex items-center gap-1"
                               >
                                 <DollarSign size={14} />
                                 {lang === 'fr' ? 'Régler' : 'تسجيل دفعة'}
+                              </button>
+                            )}
+
+                            {canDeleteCancelledOrders && order.status === 'cancelled' && (
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteCancelledOrder(order)}
+                                disabled={deletingOrderId === order.id}
+                                className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold transition-all flex items-center gap-1 shadow-xs cursor-pointer disabled:opacity-50"
+                                title={lang === 'fr' ? 'Supprimer définitivement cette commande annulée' : 'حذف هذه الطلبية الملغاة نهائياً'}
+                              >
+                                {deletingOrderId === order.id ? <Loader2 size={14} className="animate-spin" /> : <Trash2 size={14} />}
+                                {lang === 'fr' ? 'Supprimer' : 'حذف نهائي'}
                               </button>
                             )}
                           </div>
@@ -3081,13 +3485,8 @@ export default function AdminDashboard({
                 </div>
 
                 <div className="p-6 overflow-y-auto space-y-6">
-                  {/* Doctor Summary */}
-                  <div className="bg-slate-50 p-4 rounded-2xl border border-slate-100 flex items-center justify-between text-xs">
-                    <div>
-                      <p className="font-extrabold text-slate-900 text-sm">{editingOrder.doctorName}</p>
-                      <p className="text-slate-500">{editingOrder.doctorClinic} • 📞 {editingOrder.doctorPhone}</p>
-                    </div>
-                  </div>
+                  {/* Doctor Summary & Switcher */}
+                  {renderEditOrderDoctorSection()}
 
                   {/* 1. Payment Method Selection (Cash vs Credit) */}
                   <div className="space-y-2">
@@ -4395,6 +4794,17 @@ export default function AdminDashboard({
                                   <Pencil size={14} />
                                 </button>
                               )}
+                              {canDeleteCancelledOrders && order.status === 'cancelled' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteCancelledOrder(order)}
+                                  disabled={deletingOrderId === order.id}
+                                  className="p-1.5 text-rose-500 hover:text-white hover:bg-rose-600 bg-rose-50 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                                  title={lang === 'fr' ? 'Supprimer définitivement cette commande annulée' : 'حذف الطلبية الملغاة نهائياً'}
+                                >
+                                  {deletingOrderId === order.id ? <Loader2 size={14} className="animate-spin" /> : <Trash2 size={14} />}
+                                </button>
+                              )}
                               {order.remainingBalance > 0 ? (
                                 <button
                                   onClick={() => setSelectedOrderForPayment(order)}
@@ -5269,16 +5679,8 @@ export default function AdminDashboard({
             </div>
 
             <div className="p-6 space-y-5 text-xs max-h-[70vh] overflow-y-auto">
-              {/* Doctor info summary */}
-              <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-100 flex justify-between items-center">
-                <div>
-                  <p className="font-bold text-slate-800 text-sm">{editingOrder.doctorName}</p>
-                  <p className="text-slate-500 text-xs">{editingOrder.doctorClinic} • {editingOrder.doctorPhone}</p>
-                </div>
-                <span className="bg-slate-200 text-slate-700 font-extrabold text-[10px] px-2.5 py-1 rounded-lg">
-                  #{editingOrder.id ? editingOrder.id.slice(-6).toUpperCase() : ''}
-                </span>
-              </div>
+              {/* Doctor info summary & switcher */}
+              {renderEditOrderDoctorSection()}
 
               {/* Add Product by Direct Search section */}
               <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 space-y-3">

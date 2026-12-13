@@ -39,7 +39,50 @@ export default function ClientSituationView({
   currentUser,
   shopInfo
 }: ClientSituationViewProps) {
-  const { alert } = useAppDialog();
+  const { alert, confirm } = useAppDialog();
+  const [deletingCancelledId, setDeletingCancelledId] = useState<string | null>(null);
+  const canDeleteCancelled = currentUser?.role === 'admin' || currentUser?.role === 'manager';
+
+  const handleDeleteCancelledOrder = async (order: Order) => {
+    if (!canDeleteCancelled || order.status !== 'cancelled') return;
+    const shortId = order.id ? order.id.slice(-6).toUpperCase() : 'N/A';
+    const ok = await confirm(
+      lang === 'fr'
+        ? `Supprimer définitivement la commande annulée #${shortId} ? Cette action est irréversible.`
+        : `هل أنت متأكد من حذف الطلبية الملغاة #${shortId} نهائياً؟ لا يمكن التراجع عن هذا الإجراء.`
+    );
+    if (!ok) return;
+
+    setDeletingCancelledId(order.id);
+    try {
+      await deleteDoc(doc(db, 'orders', order.id));
+      if (currentUser) {
+        await logActivity(
+          currentUser,
+          'order_delete_cancelled',
+          'order',
+          `Supprimé la commande annulée #${shortId} depuis la situation client (${order.totalAfterDiscount} DA)`,
+          order.id
+        ).catch(() => {});
+      }
+      alert(
+        lang === 'fr'
+          ? `Commande annulée #${shortId} supprimée !`
+          : `تم حذف الطلبية الملغاة #${shortId} بنجاح!`,
+        'success'
+      );
+    } catch (err) {
+      console.error('Error deleting cancelled order from client situation:', err);
+      alert(
+        lang === 'fr'
+          ? 'Erreur lors de la suppression de la commande annulée.'
+          : 'حدث خطأ أثناء حذف الطلبية الملغاة.',
+        'error'
+      );
+    } finally {
+      setDeletingCancelledId(null);
+    }
+  };
   const isRtl = lang === 'ar';
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedClientId, setSelectedClientId] = useState<string | null>(null);
@@ -1260,12 +1303,15 @@ export default function ClientSituationView({
                         <th className="py-2 px-3 text-left rtl:text-right">{getTranslation(lang, 'orderId')}</th>
                         <th className="py-2 px-3 text-left rtl:text-right">{getTranslation(lang, 'total')}</th>
                         <th className="py-2 px-3 text-left rtl:text-right">{lang === 'fr' ? 'Motif' : 'السبب'}</th>
+                        {canDeleteCancelled && (
+                          <th className="py-2 px-3 text-right rtl:text-left">{lang === 'fr' ? 'Action' : 'إجراء'}</th>
+                        )}
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-50">
                       {clientReturns.length === 0 && cancelledOrders.length === 0 ? (
                         <tr>
-                          <td colSpan={4} className="py-6 text-center text-xs text-slate-400">
+                          <td colSpan={canDeleteCancelled ? 5 : 4} className="py-6 text-center text-xs text-slate-400">
                             {lang === 'fr' ? 'Aucun retour.' : 'لا توجد مرتجعات.'}
                           </td>
                         </tr>
@@ -1279,6 +1325,7 @@ export default function ClientSituationView({
                               </td>
                               <td className="py-2 px-3 font-bold text-amber-600">{formatPrice(ret.totalAmount)}</td>
                               <td className="py-2 px-3 text-xs text-slate-500">{ret.reason || '-'}</td>
+                              {canDeleteCancelled && <td className="py-2 px-3" />}
                             </tr>
                           ))}
                           {cancelledOrders.map((order) => (
@@ -1293,6 +1340,19 @@ export default function ClientSituationView({
                               <td className="py-2 px-3 text-xs text-rose-500 font-bold">
                                 {lang === 'fr' ? 'Commande annulée' : 'طلب ملغى'}
                               </td>
+                              {canDeleteCancelled && (
+                                <td className="py-2 px-3 text-right rtl:text-left">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteCancelledOrder(order)}
+                                    disabled={deletingCancelledId === order.id}
+                                    className="p-1.5 text-rose-600 hover:text-white hover:bg-rose-600 bg-rose-100/70 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                                    title={lang === 'fr' ? 'Supprimer cette commande annulée' : 'حذف هذه الطلبية الملغاة نهائياً'}
+                                  >
+                                    <Trash2 size={13} />
+                                  </button>
+                                </td>
+                              )}
                             </tr>
                           ))}
                         </>

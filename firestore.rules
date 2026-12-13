@@ -117,7 +117,7 @@ service cloud.firestore {
         request.resource.data.status == 'cancelled' &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'cancelledAt', 'cancelledBy', 'cancelledByName'])
       );
-      allow delete: if isAdmin();
+      allow delete: if isAdmin() || (isManagerOrAdmin() && resource.data.status == 'cancelled');
     }
     
     // Payments
